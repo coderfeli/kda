@@ -9,6 +9,11 @@ runs the first event at once and then waits for the kernel. So a flush of the ca
 enough to cover a launch, is queued first, and the host queues both events and the call
 behind it. The first event then fires as the flush ends, with the kernel already waiting.
 
+The flush reads. A flush that writes leaves the caches full of its own dirty lines, and the
+timed kernel is charged for writing them back when it allocates lines of its own: it doubled
+the time of a kernel with plain stores and left one with streaming stores alone, a 1.9x
+speedup that was 1.1x behind any other kernel.
+
 Two events with nothing between them are still some 4 us apart, and a graph replay adds
 about 7 us of markers of its own: more than a short kernel takes. Both are the same for any
 kernel, so a timer measures them once, from launches of one and of nine tiny kernels, and
@@ -63,6 +68,8 @@ class GpuTimer:
         self._finish = torch.cuda.Event.synchronize
         self._sync = torch.cuda.synchronize
         self._zero = torch.Tensor.zero_
+        self._sum = torch.sum
+        self._float32 = torch.float32
         self._empty = torch.empty
         self._int8 = torch.int8
         self._graph = torch.cuda.CUDAGraph
@@ -107,12 +114,13 @@ class GpuTimer:
 
     def _span(self, call):
         if self._flushed is None:
-            self._flushed = self._empty(
-                _FLUSH_BYTES, dtype=self._int8, device=self._device
+            self._flushed = self._zero(
+                self._empty(_FLUSH_BYTES // 4, dtype=self._float32, device=self._device)
             )
+            self._total = self._empty((), dtype=self._float32, device=self._device)
         start = self._event(enable_timing=True)
         end = self._event(enable_timing=True)
-        self._zero(self._flushed)
+        self._sum(self._flushed, 0, out=self._total)
         self._record(start)
         result = call()
         self._record(end)
