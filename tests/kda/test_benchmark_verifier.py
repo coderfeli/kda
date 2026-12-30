@@ -10,7 +10,7 @@ import statistics
 import sys
 import types
 from collections import namedtuple
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -172,9 +172,8 @@ def test_the_timer_can_average_samples_and_keeps_median_default(monkeypatch):
     module = _load_bench_common(monkeypatch)
     monkeypatch.setattr(module, "require_rocm_timer", lambda: "7.2")
     module.torch.cuda.set_device = lambda device: None
-    module.torch.cuda.synchronize = lambda device: None
-    module.torch.cuda.CUDAGraph = lambda: SimpleNamespace(replay=lambda: "replayed")
-    module.torch.cuda.graph = nullcontext
+    monkeypatch.setattr(module, "launches_for", lambda args: 3)
+    monkeypatch.setattr(module, "own_copy", lambda args: ("copy", *args))
     floors, measured, samples = [], [], [1.0, 2.0, 9.0]
     monkeypatch.setattr(module, "_keep_card_busy", floors.append)
 
@@ -182,7 +181,13 @@ def test_the_timer_can_average_samples_and_keeps_median_default(monkeypatch):
         measured.append((invoke(), settings))
         return samples
 
-    monkeypatch.setattr(module, "_timer", lambda _: SimpleNamespace(measure=measure))
+    def replays(run, argument_sets):
+        for args in argument_sets:
+            run(*args)
+        return lambda: "replayed"
+
+    timer = SimpleNamespace(measure=measure, replays=replays)
+    monkeypatch.setattr(module, "_timer", lambda _: timer)
     calls = []
 
     def fn(*args):
@@ -193,15 +198,16 @@ def test_the_timer_can_average_samples_and_keeps_median_default(monkeypatch):
         return module.time_fn(fn, (4,), "cuda:0", 1, 3, **options)
 
     assert timed(use_cuda_graph=True) == (2.0, "rocm-event")
-    # Three calls compile and allocate, the fourth is captured, and only the graph is timed.
-    assert calls == [(4,)] * 4
-    assert measured == [("replayed", {"warmup": 1, "iters": 3, "replay": True})]
+    # Three calls compile and allocate; the graph then has a launch on the inputs and one on
+    # each copy of them, and only its replays are timed.
+    assert calls == [(4,)] * 4 + [("copy", 4)] * 2
+    assert measured == [("replayed", {"warmup": 1, "iters": 3, "launches": 3})]
     assert timed(use_cuda_graph=True, aggregate=statistics.mean) == (4.0, "rocm-event")
     assert len(floors) == 2
     timed(use_cuda_graph=True, keep_busy=False)
     assert len(floors) == 2
     timed(use_cuda_graph=False)
-    assert measured[-1] == ("called", {"warmup": 1, "iters": 3, "replay": False})
+    assert measured[-1] == ("called", {"warmup": 1, "iters": 3, "launches": None})
     for bad in ([], [1.0, 0.0], [float("nan")]):
         samples[:] = bad
         with pytest.raises(RuntimeError, match="invalid timings"):

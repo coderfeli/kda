@@ -40,12 +40,14 @@ as `ca.pem`.
 | --- | --- |
 | Finding and leasing cards | KFD and DRM sysfs. A card is busy when a process has a queue on it or over 256 MiB of its memory. |
 | Containers | `/dev/kfd` and the leased cards' render nodes. Agents' jobs get no capability. |
-| Timer | HIP events. A flush that reads 1 GiB comes first; what the events and a graph replay take by themselves is measured and taken off. |
+| Timer | HIP events around two replays of a graph of 3 to 16 launches, each on inputs and outputs of its own, after a read of 1 GiB. What the events and the replays take by themselves is taken off. The score is the time of a launch among others of its kind, not of one alone behind a flush. |
 | `--lock-clock` | Always refused with exit code 4. |
 | Profiling | `gpu-run -- rocprofv3 ...` |
 | Input sharing | `HSA_ENABLE_IPC_MODE_LEGACY=1`, and the candidate's process works on copies. ROCm 7.2's default IPC mode mixed up tensors of one allocation. |
 
-A kernel measured against itself comes out between 0.97x and 1.03x.
+A kernel measured against itself comes out within 1% on average over a task's workloads,
+and within 3% on any one of them. Launches of a graph do not write the caches back between
+them as separate eager launches do, so a gain from cache policy may hold only in a graph.
 
 ### Kernels without Landlock
 

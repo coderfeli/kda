@@ -27,7 +27,7 @@ from pathlib import Path
 import torch
 import torch.multiprocessing as torch_multiprocessing
 
-from kda.harness import fence
+from kda.harness import fence, rocm_timer
 from kda.harness.graph_rebind import rebind
 
 # As bench_common._keep_card_busy: a few warmup calls of a launch-bound kernel
@@ -244,39 +244,10 @@ def _rebind_graph_args(
     _rebind(captured_args, fresh_args, refresh, _take, _tensor_type)
 
 
-def _own_copy(
-    value,
-    *,
-    _tensor_type=torch.Tensor,
-    _empty_strided=torch.empty_strided,
-):
-    """``value`` with every CUDA tensor in memory of this process, laid out as it came.
-
-    The conductor's inputs arrive as IPC mappings, whose lifetime ROCm does not always keep
-    (see ``HSA_ENABLE_IPC_MODE_LEGACY`` in bench_common). A captured graph reads its inputs for
-    as long as it is replayed, so it reads copies, and no mapping outlives its request."""
-    if isinstance(value, _tensor_type):
-        if not value.is_cuda:
-            return value
-        if 0 in value.stride():
-            return value.clone()
-        return _empty_strided(
-            value.size(), value.stride(), dtype=value.dtype, device=value.device
-        ).copy_(value)
-    if isinstance(value, dict):
-        return {key: _own_copy(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        items = [_own_copy(item) for item in value]
-        return getattr(type(value), "_make", type(value))(items)
-    return value
-
-
 class _TrustedTimer:
     """ROCm GPU-side timer captured before importing candidate-controlled code."""
 
     def __init__(self, device: torch.device) -> None:
-        from . import rocm_timer
-
         rocm_timer.require_rocm_timer()
         self._timer = rocm_timer.GpuTimer(device)
         # Measured now: no candidate code has run in this process yet.
@@ -304,14 +275,23 @@ class _TrustedTimer:
         return self._checked(elapsed), result
 
     def measure(
-        self, invoke, *, warmup: int, iters: int, replay: bool, keep_busy: bool = False
+        self,
+        run,
+        argument_sets,
+        *,
+        warmup: int,
+        iters: int,
+        keep_busy: bool = False,
     ):
+        """The milliseconds of a launch of ``run``, from replays of a graph with a launch on
+        each of ``argument_sets``."""
+        invoke = self._timer.replays(run, argument_sets)
         if keep_busy:
             self._keep_card_busy(
                 invoke, self._sync, self._warmup_min_s, self._clock, self._sleep
             )
         values = self._timer.measure(
-            invoke, warmup=warmup, iters=iters, replay=replay
+            invoke, warmup=warmup, iters=iters, launches=len(argument_sets)
         )
         self._sync(self._device)
         return [self._checked(value) for value in values]
@@ -440,7 +420,8 @@ def _worker_main(
     timer = None
     no_grad = torch.no_grad
     save_file = st.save_file
-    own_copy = _own_copy
+    own_copy = rocm_timer.own_copy
+    launches_for = rocm_timer.launches_for
     synchronize = torch.cuda.synchronize
 
     def receive(_recv=connection.recv):
@@ -519,9 +500,9 @@ def _worker_main(
                     raise ValueError("invalid timing batch")
                 run_args = request["args"]
 
-                def invoke(fn=run, args=run_args):
+                def invoke(*args, fn=run):
                     with no_grad():
-                        return fn(*args)
+                        return fn(*(args or run_args))
 
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
@@ -533,14 +514,19 @@ def _worker_main(
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     output = invoke()
+                # Timed on copies; the graph of one launch answers for the results below.
+                copies = [
+                    own_copy(run_args) for _ in range(launches_for(run_args) - 1)
+                ]
                 times = timer_measure(
-                    graph.replay,
+                    invoke,
+                    [run_args, *copies],
                     warmup=warmup,
                     iters=iters,
-                    replay=True,
                     keep_busy=request["keep_busy"],
                 )
                 timer_synchronize()
+                del copies
 
                 send_response(request_id, status="need_rebind")
                 rebind = receive()

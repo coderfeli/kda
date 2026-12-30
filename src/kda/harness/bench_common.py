@@ -38,7 +38,13 @@ from . import amd_gpu
 
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind
-from .rocm_timer import GpuTimer, require_rocm_timer, timer_version
+from .rocm_timer import (
+    GpuTimer,
+    launches_for,
+    own_copy,
+    require_rocm_timer,
+    timer_version,
+)
 from .verify import (
     DEFAULT_MAX_REL_L2 as _MAX_REL_L2,
 )
@@ -733,21 +739,21 @@ def time_fn(
     require_rocm_timer()
     torch.cuda.set_device(device)
 
+    launches = None
+
     def invoke():
         return fn(*args)
 
     if use_cuda_graph:
         for _ in range(3):  # compile and allocate before the capture
             invoke()
-        torch.cuda.synchronize(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            invoke()
-        invoke = graph.replay
+        launches = launches_for(args)
+        copies = [args, *(own_copy(args) for _ in range(launches - 1))]
+        invoke = _timer(device).replays(fn, copies)
     if keep_busy:
         _keep_card_busy(invoke)
     times = _timer(device).measure(
-        invoke, warmup=warmup, iters=iters, replay=use_cuda_graph
+        invoke, warmup=warmup, iters=iters, launches=launches
     )
     if not times or any(not math.isfinite(value) or value <= 0 for value in times):
         raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")

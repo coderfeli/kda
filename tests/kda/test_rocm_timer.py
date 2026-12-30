@@ -83,6 +83,7 @@ def rocm_timer(monkeypatch, card):
     torch.float32 = "float32"
     torch.sum = read
     torch.empty = lambda size, dtype, device: Tensor(size)
+    torch.empty_strided = None
     torch.cuda = SimpleNamespace(
         Event=Event, CUDAGraph=Graph, graph=capture, synchronize=lambda device: None
     )
@@ -95,26 +96,51 @@ def rocm_timer(monkeypatch, card):
     return module
 
 
-@pytest.mark.parametrize(("replay", "fixed"), [(False, EVENT), (True, EVENT + REPLAY)])
-def test_the_events_and_the_graphs_own_time_is_taken_off(
-    rocm_timer, card, replay, fixed
-):
+def test_the_events_own_time_is_taken_off_an_eager_call(rocm_timer, card):
     timer = rocm_timer.GpuTimer("cuda:0")
-    assert timer.fixed_ms(replay) == pytest.approx(fixed)
+    assert timer.fixed_ms(False) == pytest.approx(EVENT)
     # It is measured once.
     now = card.now
-    timer.fixed_ms(replay)
+    timer.fixed_ms(False)
     assert card.now == now
 
     def call():
-        card.now += 0.25 + (REPLAY if replay else 0)
+        card.now += 0.25
         return "out"
 
     flushes = card.flushes
-    assert timer.span(call, replay=replay) == (pytest.approx(0.25), "out")
+    assert timer.span(call) == (pytest.approx(0.25), "out")
     assert card.flushes == flushes + 1  # the call started cold
     # The caches were filled by reading: a call would be charged for writing back dirty lines.
     assert card.dirtied == 1  # as the timer was set up
+
+
+def test_a_graph_is_timed_a_launch_on_inputs_of_its_own(rocm_timer, card):
+    timer = rocm_timer.GpuTimer("cuda:0")
+    replays = rocm_timer.REPLAYS
+    assert timer.fixed_ms(True) == pytest.approx(EVENT + replays * REPLAY)
+    seen = []
+
+    def run(name, ms):
+        seen.append(name)
+        card.run(ms)
+
+    call = timer.replays(run, [("a", 1.0), ("b", 2.0), ("c", 3.0)])
+    assert seen == ["a", "b", "c"]  # captured once each, and only replayed from here on
+    assert timer.measure(call, warmup=1, iters=2, launches=3) == pytest.approx([2.0] * 2)
+    assert seen == ["a", "b", "c"]
+
+
+def test_a_graph_holds_launches_enough_to_overflow_the_caches(rocm_timer, monkeypatch):
+    def tensor(nbytes):
+        one = rocm_timer.torch.Tensor(nbytes)
+        one.numel, one.element_size = lambda: nbytes, lambda: 1
+        return one
+
+    mib = 1 << 20
+    assert rocm_timer.launches_for((tensor(1), 7)) == 16
+    assert rocm_timer.launches_for(([tensor(64 * mib)], {"k": tensor(64 * mib)})) == 6
+    assert rocm_timer.launches_for((tensor(4096 * mib),)) == 3
 
 
 def test_a_call_is_never_reported_faster_than_the_floor(rocm_timer):

@@ -171,12 +171,13 @@ def test_the_worker_runs_on_its_own_copies_of_the_shared_inputs(monkeypatch):
             return Tensor((), ()).copy_(self)
 
     worker.torch.allocate = Tensor
+    monkeypatch.setattr(worker.rocm_timer, "torch", worker.torch)
     Pair = namedtuple("Pair", "a b")
     shared = Tensor((2, 3), (1, 2))  # a transposed layout
     broadcast = Tensor((4, 3), (0, 1))
     host = Tensor((2,), (1,), device="cpu")
 
-    copied = worker._own_copy(([shared, 7], {"k": Pair(broadcast, host)}))
+    copied = worker.rocm_timer.own_copy(([shared, 7], {"k": Pair(broadcast, host)}))
 
     ([own, number], named) = copied
     assert type(copied) is tuple and type(named["k"]) is Pair and number == 7
