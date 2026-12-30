@@ -2,7 +2,7 @@ schema_version = 1
 name = "score_topk_selector"
 pack = "custom_task_example"
 definition = "score_topk_selector_k16_bf16"
-languages = ["cute", "cuda", "triton", "tilelang", "tirx"]
+languages = ["flydsl", "hip", "triton", "cute", "cuda", "tilelang", "tirx"]
 gpu_count = 1
 
 [runtime]
