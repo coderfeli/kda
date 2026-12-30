@@ -1,3 +1,7 @@
+
+
+> **AMD port branch (`amd-port`)**: this fork replaces the NVIDIA-only pieces (GPU targets, skills, container runtime, CUPTI timer, Nsight Compute tooling) with AMD ROCm counterparts (gfx942/gfx950/gfx1250, rocm-smi, hipcc, torch.cuda.Event GPU timer, rocprofv3/rocprof-compute). Work in progress.
+
 <h1 align="center">Kernel Design Agents (KDA)</h1>
 
 <p align="center">

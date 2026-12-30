@@ -71,7 +71,7 @@ def _deny_process_inspection() -> None:
 
 
 TIMER_PROTOCOL = {
-    "required_cupti_major": 13,
+    "timer": "rocm-event",
     "cold_l2_cache": True,
 }
 
@@ -360,61 +360,10 @@ def _python_packages_sha256() -> str:
     return _sha256_json(sorted(rows))
 
 
-def _cupti_python_version() -> str:
-    try:
-        return importlib.metadata.version("cupti-python")
-    except importlib.metadata.PackageNotFoundError:
-        return "missing"
-
-
-def _flashinfer_identity() -> dict:
-    """The FlashInfer version, whose CUPTI bench is the timer, and its TRT-LLM BMM cubin
-    manifest (the MoE baseline's), recorded as unavailable where this FlashInfer has none."""
-    try:
-        version = str(importlib.import_module("flashinfer").__version__)
-    except (AttributeError, ImportError) as exc:
-        raise EnvironmentMismatch("cannot attest the FlashInfer version") from exc
-    if not version:
-        raise EnvironmentMismatch("cannot attest the FlashInfer version")
-    try:
-        artifacts = importlib.import_module("flashinfer.artifacts")
-        bmm_path = str(artifacts.ArtifactPath.TRTLLM_GEN_BMM)
-        bmm_checksum = str(artifacts.CheckSumHash.TRTLLM_GEN_BMM)
-    except (AttributeError, ImportError):
-        bmm_path = bmm_checksum = "unavailable"
-    return {
-        "python_version": version,
-        "trtllm_gen_bmm_path": bmm_path or "unavailable",
-        "trtllm_gen_bmm_manifest_sha256": bmm_checksum or "unavailable",
-    }
-
-
-def _require_cupti() -> str:
-    """Fail before FlashInfer can take its internal CUDA-event fallback."""
-    try:
-        importlib.import_module("cupti.cupti")
-    except (ImportError, OSError) as exc:
-        raise RuntimeError(
-            "CUPTI Python bindings are unavailable; timer fallback is forbidden"
-        ) from exc
-    version = _cupti_python_version()
-    try:
-        major = int(version.split(".", 1)[0])
-    except ValueError as exc:
-        raise RuntimeError(f"invalid cupti-python version {version!r}") from exc
-    required = TIMER_PROTOCOL["required_cupti_major"]
-    if major < required:
-        raise RuntimeError(
-            f"cupti-python {version} is too old; CUPTI {required}+ is required and "
-            "timer fallback is forbidden"
-        )
-    return version
-
-
-def _nvcc_version() -> str:
+def _hipcc_version() -> str:
     try:
         result = subprocess.run(
-            ["nvcc", "--version"],
+            ["hipcc", "--version"],
             check=True,
             capture_output=True,
             text=True,
@@ -422,6 +371,13 @@ def _nvcc_version() -> str:
     except (OSError, subprocess.CalledProcessError) as exc:
         return f"unavailable:{type(exc).__name__}"
     return " ".join(result.stdout.split())
+
+
+def _require_rocm_timer() -> str:
+    """Fail before the timer can fall back to a host-side or non-ROCm timer."""
+    from .rocm_timer import require_rocm_timer
+
+    return require_rocm_timer()
 
 
 def _decode_nvml(value) -> str:
@@ -510,29 +466,6 @@ def _nvml_device_environment(device: torch.device) -> dict:
         pynvml.nvmlShutdown()
 
 
-def _cute_dsl_version() -> str:
-    """The pinned CuTe-DSL (``nvidia-cutlass-dsl``) version.
-
-    Recorded in the benchmark environment: a CuTe-DSL kernel's codegen — and thus
-    its latency — can change across CuTe-DSL releases (e.g. the 4.5 -> 4.6 bump
-    that changes some ``cute.arch`` spellings). Returns ``"unknown"``
-    off the pinned environment.
-    """
-    import importlib.metadata as _md
-
-    for dist in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl"):
-        try:
-            return _md.version(dist)
-        except Exception:  # noqa: BLE001, S110 - try the next distribution alias.
-            pass
-    try:
-        import cutlass
-
-        return str(getattr(cutlass, "__version__", "unknown"))
-    except Exception:  # noqa: BLE001 - version capture is best effort off-image.
-        return "unknown"
-
-
 def capture_environment(device: torch.device) -> dict:
     """Capture the exact hardware and software identity used by a frozen trace."""
     props = torch.cuda.get_device_properties(device)
@@ -542,28 +475,25 @@ def capture_environment(device: torch.device) -> dict:
         "total_memory_bytes": props.total_memory,
         "multiprocessor_count": props.multi_processor_count,
         "l2_cache_size_bytes": getattr(props, "L2_cache_size", "unavailable"),
-        "nvcc_version": _nvcc_version(),
-        "cute_dsl_version": _cute_dsl_version(),
-        "torch_cuda_version": str(torch.version.cuda or ""),
+        "hipcc_version": _hipcc_version(),
+                "torch_hip_version": str(torch.version.hip or ""),
         "torch_version": str(torch.__version__),
         "python_version": sys.version,
         "python_implementation": platform.python_implementation(),
         "platform": platform.platform(),
         "libc": list(platform.libc_ver()),
         "python_packages_sha256": _python_packages_sha256(),
-        "flashinfer_tree_sha256": _module_tree_sha256("flashinfer"),
-        "flashinfer_identity": _flashinfer_identity(),
-        "cupti_python_version": _cupti_python_version(),
+                "rocm_timer": _rocm_timer_version(),
         "runtime_environment": {
             name: os.environ.get(name, "")
             for name in (
-                "CUDA_VISIBLE_DEVICES",
-                "NVIDIA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
                 "CUDA_MODULE_LOADING",
                 "CUDA_LAUNCH_BLOCKING",
                 "CUDA_CACHE_DISABLE",
                 "CUBLAS_WORKSPACE_CONFIG",
-                "NVIDIA_TF32_OVERRIDE",
                 "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
                 "CUDA_DEVICE_MAX_CONNECTIONS",
                 "PYTORCH_CUDA_ALLOC_CONF",
@@ -571,12 +501,11 @@ def capture_environment(device: torch.device) -> dict:
         },
     }
     env.update(_nvml_device_environment(device))
-    # Recorded, not required: only a task built on CuTe-DSL needs it, like the BMM manifest.
     unattested = [
         key
         for key, value in env.items()
         if isinstance(value, str)
-        and key != "cute_dsl_version"
+        and key != "rocm_timer"
         and (
             value in {"missing", "unknown", "unavailable"}
             or value.startswith("unavailable:")
@@ -811,13 +740,8 @@ def _graph_replay_reference_args(capture_args, rebind_args, refresh=()):
 
 
 def _reset_persisting_l2_cache() -> None:
-    try:
-        reset = torch.cuda.cudart().cudaCtxResetPersistingL2Cache
-    except (AttributeError, RuntimeError):
-        return
-    result = reset()
-    if isinstance(result, int) and result != 0:
-        raise RuntimeError(f"cudaCtxResetPersistingL2Cache failed with {result}")
+    """ROCm has no persisting L2 window to reset; kept for the shared timing API."""
+    return None
 
 
 # A count of warmup calls is a few microseconds for a launch-bound kernel, too
@@ -855,45 +779,26 @@ def time_fn(
     aggregate=statistics.median,
     keep_busy=True,
 ):
-    del device  # Kept in the shared timing API; CUPTI selects the active CUDA device.
-    _reset_persisting_l2_cache()
-    _require_cupti()
-    flashinfer_testing = importlib.import_module("flashinfer.testing")
+    from .rocm_timer import bench_gpu_time
+
+    _require_rocm_timer()
+    torch.cuda.set_device(device)
     if keep_busy:
         _keep_card_busy(lambda: fn(*args))
-
-    def reject_fallback(*_args, **_kwargs):
-        raise RuntimeError("FlashInfer attempted a non-CUPTI timer fallback")
-
-    fallback_names = (
-        "bench_gpu_time_with_cuda_event",
-        "bench_gpu_time_with_cudagraph",
-    )
-    fallback_timers = {
-        name: getattr(flashinfer_testing, name)
-        for name in fallback_names
-        if hasattr(flashinfer_testing, name)
-    }
-    try:
-        for name in fallback_timers:
-            setattr(flashinfer_testing, name, reject_fallback)
-        times = [
-            float(value)
-            for value in flashinfer_testing.bench_gpu_time_with_cupti(
-                fn=fn,
-                dry_run_iters=warmup,
-                repeat_iters=iters,
-                input_args=tuple(args),
-                cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
-                use_cuda_graph=use_cuda_graph,
-            )
-        ]
-    finally:
-        for name, timer in fallback_timers.items():
-            setattr(flashinfer_testing, name, timer)
+    times = [
+        float(value)
+        for value in bench_gpu_time(
+            fn=fn,
+            dry_run_iters=warmup,
+            repeat_iters=iters,
+            input_args=tuple(args),
+            cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
+            use_cuda_graph=use_cuda_graph,
+        )
+    ]
     if not times or any(not math.isfinite(value) or value <= 0 for value in times):
-        raise RuntimeError(f"CUPTI returned invalid timings: {times!r}")
-    return aggregate(times), "cupti"
+        raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
+    return aggregate(times), TIMER_PROTOCOL["timer"]
 
 
 _BASELINE_DRIFT_TOLERANCE = 0.10
@@ -1380,7 +1285,7 @@ def run_benchmark(
          fails fast on first failure)
       4. Performance timing & replay anti-cheat (closes candidate worker,
          measures live baselines A1 on a candidate-free GPU, respawns worker,
-         runs candidate anti-cache + input rebind + CUPTI timing, then A2)
+         runs candidate anti-cache + input rebind + ROCm event timing, then A2)
 
     Baseline and candidate timing only start once Stages 1-3 all pass, so broken
     submissions pay zero baseline-timing cost.

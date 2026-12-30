@@ -21,21 +21,23 @@ class GpuTarget(NamedTuple):
 
 # --gpu describes the worker, which may be remote from the launcher.
 GPU_TARGETS = {
-    "h100": GpuTarget("9.0", "sm_90a", "sm90-hardware"),
-    "h200": GpuTarget("9.0", "sm_90a", "sm90-hardware"),
-    "b200": GpuTarget("10.0", "sm_100a", "sm100-hardware"),
-    "gb200": GpuTarget("10.0", "sm_100a", "sm100-hardware"),
-    "b300": GpuTarget("10.3", "sm_103a", "sm100-hardware"),
-    "gb300": GpuTarget("10.3", "sm_103a", "sm100-hardware"),
+    "mi300x": GpuTarget("gfx942", "gfx942", "cdna3-isa"),
+    "mi325x": GpuTarget("gfx942", "gfx942", "cdna3-isa"),
+    "mi350x": GpuTarget("gfx950", "gfx950", "cdna4-isa"),
+    "mi355x": GpuTarget("gfx950", "gfx950", "cdna4-isa"),
+    "mi400": GpuTarget("gfx1250", "gfx1250", "cdna5-isa"),
+    "mi455x": GpuTarget("gfx1250", "gfx1250", "cdna5-isa"),
 }
 
 # Keys are directory names under skills/. Values go into the cell's AGENTS.md.
 SKILLS = {
-    "sm90-hardware": "Check Hopper limits, warpgroup synchronization and instruction behavior.",
-    "sm100-hardware": "Check Blackwell limits, memory layouts and synchronization contracts.",
+    "cdna3-isa": "Check CDNA3 (MI300/MI325) limits, LDS/AGPR/VGPR usage and synchronization.",
+    "cdna4-isa": "Check CDNA4 (MI350/MI355) limits, LDS/AGPR/VGPR usage and synchronization.",
+    "cdna5-isa": "Check CDNA5 (MI400/MI455) limits, LDS/AGPR/VGPR usage and synchronization.",
     "kernel-profiling": (
-        "Plan the pipeline, measure the critical path and analyze Nsight Compute reports. "
-        "Profile a separate probe because the benchmark already uses CUPTI."
+        "Plan the pipeline, measure the critical path and analyze rocprofv3 / "
+        "rocprof-compute reports. Profile a separate probe because the benchmark "
+        "already uses the GPU-side event timer."
     ),
 }
 

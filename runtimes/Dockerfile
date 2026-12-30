@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Build once from the repository root with docker build -f runtimes/Dockerfile -t kda .
-ARG BASE_IMAGE=nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
+# TODO(amd-port): pin a digest for the ROCm image before publishing builds.
+ARG BASE_IMAGE=rocm/dev-ubuntu-24.04:7.0.2
 ARG GPU_TOOLCHAIN=toolchain
 FROM ghcr.io/astral-sh/uv:0.11.19@sha256:b46b03ddfcfbf8f547af7e9eaefdf8a39c8cebcba7c98858d3162bd28cf536f6 AS uv
 

@@ -30,7 +30,7 @@ import torch.multiprocessing as torch_multiprocessing
 from kda.harness import fence
 from kda.harness.graph_rebind import rebind
 
-_CUPTI_ESTIMATION_CALLS = 6
+_TIMER_ESTIMATION_CALLS = 6
 # As bench_common._keep_card_busy: a few warmup calls of a launch-bound kernel
 # do not take the card out of its idle state, so every timing first keeps it
 # busy with the timed call for at least this long.
@@ -246,37 +246,13 @@ def _rebind_graph_args(
 
 
 class _TrustedTimer:
-    """Capture the CUPTI entrypoint before importing candidate-controlled code."""
+    """ROCm GPU-side timer captured before importing candidate-controlled code."""
 
     def __init__(self, device: torch.device) -> None:
-        try:
-            importlib.import_module("cupti.cupti")
-        except (ImportError, OSError) as exc:
-            raise RuntimeError(
-                "CUPTI Python bindings are unavailable; timer fallback is forbidden"
-            ) from exc
-        try:
-            version = importlib.metadata.version("cupti-python")
-            major = int(version.split(".", 1)[0])
-        except (importlib.metadata.PackageNotFoundError, ValueError) as exc:
-            raise RuntimeError("cannot verify the cupti-python version") from exc
-        if major < 13:
-            raise RuntimeError(
-                f"cupti-python {version} is too old; CUPTI 13+ is required"
-            )
+        from . import rocm_timer
 
-        testing = importlib.import_module("flashinfer.testing")
-        self._testing = testing
-        self._bench = testing.bench_gpu_time_with_cupti
-        self._fallback_timers = {
-            name: getattr(testing, name)
-            for name in (
-                "bench_gpu_time_with_cuda_event",
-                "bench_gpu_time_with_cudagraph",
-            )
-            if hasattr(testing, name)
-        }
-        self._setattr = setattr
+        rocm_timer.require_rocm_timer()
+        self._bench = rocm_timer.bench_gpu_time
         self._sync = torch.cuda.synchronize
         # Captured with its settings before candidate import, like the timer itself.
         self._keep_card_busy = keep_card_busy
@@ -286,19 +262,9 @@ class _TrustedTimer:
         self._float = float
         self._isfinite = math.isfinite
         self._device = device
-        try:
-            self._reset_persisting_l2 = (
-                torch.cuda.cudart().cudaCtxResetPersistingL2Cache
-            )
-        except (AttributeError, RuntimeError):
-            self._reset_persisting_l2 = None
 
     def reset_persisting_l2(self) -> None:
-        if self._reset_persisting_l2 is None:
-            return
-        result = self._reset_persisting_l2()
-        if isinstance(result, int) and result != 0:
-            raise RuntimeError(f"cudaCtxResetPersistingL2Cache failed with {result}")
+        return None
 
     def measure(
         self,
@@ -309,33 +275,23 @@ class _TrustedTimer:
         use_cuda_graph: bool = False,
         keep_busy: bool = False,
     ):
-        def reject_fallback(*_args, **_kwargs):
-            raise RuntimeError("FlashInfer attempted a non-CUPTI timer fallback")
-
-        self.reset_persisting_l2()
         # Only scoring replays may run extra calls: a per-call timing batch counts them.
         if keep_busy:
             self._keep_card_busy(
                 invoke, self._sync, self._warmup_min_s, self._clock, self._sleep
             )
-        try:
-            for name in self._fallback_timers:
-                self._setattr(self._testing, name, reject_fallback)
-            values = self._bench(
-                fn=invoke,
-                dry_run_iters=warmup,
-                repeat_iters=iters,
-                input_args=(),
-                cold_l2_cache=True,
-                use_cuda_graph=use_cuda_graph,
-            )
-        finally:
-            for name, timer in self._fallback_timers.items():
-                self._setattr(self._testing, name, timer)
+        values = self._bench(
+            fn=invoke,
+            dry_run_iters=warmup,
+            repeat_iters=iters,
+            input_args=(),
+            cold_l2_cache=True,
+            use_cuda_graph=use_cuda_graph,
+        )
         self._sync(self._device)
         times = [self._float(value) for value in values]
         if not times or any(not self._isfinite(value) or value <= 0 for value in times):
-            raise RuntimeError(f"CUPTI returned invalid timings: {times!r}")
+            raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
         return times
 
     def synchronize(self) -> None:
@@ -586,7 +542,7 @@ def _worker_main(
                 ):
                     nonlocal call_index
                     timer_reset_persisting_l2()
-                    timed_index = call_index - _CUPTI_ESTIMATION_CALLS - batch_warmup
+                    timed_index = call_index - _TIMER_ESTIMATION_CALLS - batch_warmup
                     if not 0 <= timed_index < batch_iters:
                         timed_index = None
                     send_response(
@@ -634,10 +590,10 @@ def _worker_main(
                     warmup=warmup,
                     iters=iters,
                 )
-                expected_calls = _CUPTI_ESTIMATION_CALLS + warmup + iters
+                expected_calls = _TIMER_ESTIMATION_CALLS + warmup + iters
                 if call_index != expected_calls or len(times) != iters:
                     raise RuntimeError(
-                        "unexpected CUPTI call sequence: "
+                        "unexpected timer call sequence: "
                         f"{call_index}/{expected_calls} calls, {len(times)}/{iters} times"
                     )
                 send_response(
@@ -941,7 +897,7 @@ class CandidateWorker:
             if status == "need_input":
                 call_index = response.get("call_index")
                 expected_timed_index = (
-                    next_call_index - _CUPTI_ESTIMATION_CALLS - warmup
+                    next_call_index - _TIMER_ESTIMATION_CALLS - warmup
                 )
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
@@ -975,7 +931,7 @@ class CandidateWorker:
                 self._assert_no_child_processes()
                 timed_index = response.get("timed_index")
                 expected_timed_index = (
-                    next_call_index - _CUPTI_ESTIMATION_CALLS - warmup
+                    next_call_index - _TIMER_ESTIMATION_CALLS - warmup
                 )
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
@@ -1021,7 +977,7 @@ class CandidateWorker:
                 raise CandidateWorkerError("candidate worker returned invalid timings")
             if (
                 awaiting_iteration
-                or next_call_index != _CUPTI_ESTIMATION_CALLS + warmup + iters
+                or next_call_index != _TIMER_ESTIMATION_CALLS + warmup + iters
                 or call_count != next_call_index
             ):
                 raise CandidateWorkerError("candidate timing call sequence is invalid")
@@ -1042,7 +998,7 @@ class CandidateWorker:
             return (
                 # Include all work in an eager batch, including uneven dispatches.
                 statistics.fmean(values),
-                "cupti",
+                "rocm-event",
                 candidate_wall_ms,
                 output,
                 selected_context,
