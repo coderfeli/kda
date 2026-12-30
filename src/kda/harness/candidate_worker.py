@@ -244,6 +244,33 @@ def _rebind_graph_args(
     _rebind(captured_args, fresh_args, refresh, _take, _tensor_type)
 
 
+def _own_copy(
+    value,
+    *,
+    _tensor_type=torch.Tensor,
+    _empty_strided=torch.empty_strided,
+):
+    """``value`` with every CUDA tensor in memory of this process, laid out as it came.
+
+    The conductor's inputs arrive as IPC mappings, whose lifetime ROCm does not always keep
+    (see ``HSA_ENABLE_IPC_MODE_LEGACY`` in bench_common). A captured graph reads its inputs for
+    as long as it is replayed, so it reads copies, and no mapping outlives its request."""
+    if isinstance(value, _tensor_type):
+        if not value.is_cuda:
+            return value
+        if 0 in value.stride():
+            return value.clone()
+        return _empty_strided(
+            value.size(), value.stride(), dtype=value.dtype, device=value.device
+        ).copy_(value)
+    if isinstance(value, dict):
+        return {key: _own_copy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_own_copy(item) for item in value]
+        return getattr(type(value), "_make", type(value))(items)
+    return value
+
+
 class _TrustedTimer:
     """ROCm GPU-side timer captured before importing candidate-controlled code."""
 
@@ -252,6 +279,9 @@ class _TrustedTimer:
 
         rocm_timer.require_rocm_timer()
         self._timer = rocm_timer.GpuTimer(device)
+        # Measured now: no candidate code has run in this process yet.
+        for replay in (False, True):
+            self._timer.fixed_ms(replay)
         self._sync = torch.cuda.synchronize
         # Captured with its settings before candidate import, like the timer itself.
         self._keep_card_busy = keep_card_busy
@@ -273,12 +303,16 @@ class _TrustedTimer:
         elapsed, result = self._timer.span(call)
         return self._checked(elapsed), result
 
-    def measure(self, invoke, *, warmup: int, iters: int, keep_busy: bool = False):
+    def measure(
+        self, invoke, *, warmup: int, iters: int, replay: bool, keep_busy: bool = False
+    ):
         if keep_busy:
             self._keep_card_busy(
                 invoke, self._sync, self._warmup_min_s, self._clock, self._sleep
             )
-        values = self._timer.measure(invoke, warmup=warmup, iters=iters)
+        values = self._timer.measure(
+            invoke, warmup=warmup, iters=iters, replay=replay
+        )
         self._sync(self._device)
         return [self._checked(value) for value in values]
 
@@ -398,7 +432,19 @@ def _worker_main(
     timer = None
     no_grad = torch.no_grad
     save_file = st.save_file
-    receive = connection.recv
+    own_copy = _own_copy
+    synchronize = torch.cuda.synchronize
+
+    def receive(_recv=connection.recv):
+        message = _recv()
+        if "args" in message:
+            shared = message["args"]
+            message["args"] = own_copy(shared)
+            if device.type == "cuda":
+                synchronize(device)  # the copies read the mappings until here
+            del shared
+        return message
+
     send_response = partial(_send_response, connection.send_bytes)
     timer_measure = None
     timer_span = None
@@ -483,6 +529,7 @@ def _worker_main(
                     graph.replay,
                     warmup=warmup,
                     iters=iters,
+                    replay=True,
                     keep_busy=request["keep_busy"],
                 )
                 timer_synchronize()

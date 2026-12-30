@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import hashlib
 import hmac
 import importlib
@@ -24,6 +25,12 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
+
+# The conductor shares each call's inputs with the candidate's process. In ROCm 7.2's default
+# (dmabuf) mode, tensors of one allocation opened and closed one by one left some of them
+# unmapped or showing old contents: wrong outputs, page faults, "invalid argument". Legacy mode
+# does not. HIP reads this as it starts, and the worker inherits it.
+os.environ.setdefault("HSA_ENABLE_IPC_MODE_LEGACY", "1")
 
 import torch
 
@@ -706,6 +713,12 @@ def _keep_card_busy(invoke) -> None:
             time.sleep(idle)
 
 
+@functools.cache
+def _timer(device: torch.device) -> GpuTimer:
+    """One a card, so that what it takes off is measured once."""
+    return GpuTimer(device)
+
+
 def time_fn(
     fn,
     args,
@@ -733,7 +746,9 @@ def time_fn(
         invoke = graph.replay
     if keep_busy:
         _keep_card_busy(invoke)
-    times = GpuTimer(device).measure(invoke, warmup=warmup, iters=iters)
+    times = _timer(device).measure(
+        invoke, warmup=warmup, iters=iters, replay=use_cuda_graph
+    )
     if not times or any(not math.isfinite(value) or value <= 0 for value in times):
         raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
     return aggregate(times), TIMER_PROTOCOL["timer"]

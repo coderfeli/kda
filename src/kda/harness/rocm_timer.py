@@ -8,14 +8,25 @@ takes. The events alone would also count the host's time to launch the call: an 
 runs the first event at once and then waits for the kernel. So a flush of the caches, long
 enough to cover a launch, is queued first, and the host queues both events and the call
 behind it. The first event then fires as the flush ends, with the kernel already waiting.
+
+Two events with nothing between them are still some 4 us apart, and a graph replay adds
+about 7 us of markers of its own: more than a short kernel takes. Both are the same for any
+kernel, so a timer measures them once, from launches of one and of nine tiny kernels, and
+takes them off.
 """
 
 from __future__ import annotations
+
+import statistics
 
 import torch
 
 # Larger than the last-level cache, so every timed call starts cold.
 _FLUSH_BYTES = 1 << 30
+_TINY_COUNTS = (1, 9)
+_TINY_ITERS = 80
+# A kernel is never reported faster than this, whatever is taken off.
+_LEAST_MS = 5e-4
 
 
 def timer_version() -> str:
@@ -54,10 +65,47 @@ class GpuTimer:
         self._zero = torch.Tensor.zero_
         self._empty = torch.empty
         self._int8 = torch.int8
+        self._graph = torch.cuda.CUDAGraph
+        self._capture = torch.cuda.graph
+        self._median = statistics.median
         self._flushed = None
+        self._fixed: dict[bool, float] = {}
 
-    def span(self, call):
-        """Run ``call()`` between two events: ``(milliseconds, what it returned)``."""
+    def fixed_ms(self, replay: bool) -> float:
+        """What a span takes beside its kernels, with or without a graph around them."""
+        if replay not in self._fixed:
+            tiny = self._empty(64, dtype=self._int8, device=self._device)
+            taken = []
+            for count in _TINY_COUNTS:
+
+                def call(count=count):
+                    for _ in range(count):
+                        self._zero(tiny)
+
+                call()
+                if replay:
+                    self._sync(self._device)
+                    graph = self._graph()
+                    with self._capture(graph):
+                        call()
+                    call = graph.replay
+                for _ in range(10):
+                    self._span(call)
+                taken.append(
+                    self._median([self._span(call)[0] for _ in range(_TINY_ITERS)])
+                )
+            few, many = _TINY_COUNTS
+            each = (taken[1] - taken[0]) / (many - few)
+            self._fixed[replay] = max(0.0, taken[0] - few * each)
+        return self._fixed[replay]
+
+    def span(self, call, *, replay: bool = False):
+        """One call's kernels on the GPU: ``(milliseconds, what the call returned)``."""
+        fixed = self.fixed_ms(replay)
+        elapsed, result = self._span(call)
+        return max(_LEAST_MS, elapsed - fixed), result
+
+    def _span(self, call):
         if self._flushed is None:
             self._flushed = self._empty(
                 _FLUSH_BYTES, dtype=self._int8, device=self._device
@@ -71,9 +119,13 @@ class GpuTimer:
         self._finish(end)
         return float(self._elapsed(start, end)), result
 
-    def measure(self, call, *, warmup: int, iters: int) -> list[float]:
-        """The GPU milliseconds of each of ``iters`` calls, after ``warmup`` untimed ones."""
+    def measure(
+        self, call, *, warmup: int, iters: int, replay: bool = False
+    ) -> list[float]:
+        """The GPU milliseconds of each of ``iters`` calls, after ``warmup`` untimed ones.
+        ``replay``: the call replays a graph."""
+        self.fixed_ms(replay)
         for _ in range(warmup):
             call()
         self._sync(self._device)
-        return [self.span(call)[0] for _ in range(iters)]
+        return [self.span(call, replay=replay)[0] for _ in range(iters)]
