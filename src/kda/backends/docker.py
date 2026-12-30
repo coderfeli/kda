@@ -287,16 +287,22 @@ class DockerExecutor(LocalGpuExecutor):
             base_env = {
                 "HOME": "/workspace",
                 "USER": "agent",
-                # Docker makes /workspace for the mounts under it, owned by root, and a job a
-                # rootful daemon runs as the agent's uid cannot write there; uv will not run
-                # even `--no-sync` without a cache it can write. The agent's own still wins.
+                # uv will not run even `--no-sync` without a cache it can write. The agent's
+                # own still wins.
                 "UV_CACHE_DIR": "/tmp/uv-cache",
                 **env,
             }
             # rocprofv3 needs no capability, so an agent's job gets none.
             exec_kwargs = {"command": list(argv), "environment": base_env}
             if not rootless:
-                exec_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
+                uid, gid = os.getuid(), os.getgid()
+                exec_kwargs["user"] = f"{uid}:{gid}"
+                # Docker makes /workspace for the mounts under it, owned by root. It is the
+                # job's home, where the kernels' compilers keep their caches (FlyDSL crashes
+                # without one): the job gets one it can write.
+                exec_kwargs["tmpfs"] = {
+                    "/workspace": f"rw,exec,uid={uid},gid={gid},mode=755"
+                }
             kwargs = {
                 "working_dir": working_dir,
                 "volumes": volumes,

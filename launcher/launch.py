@@ -39,6 +39,9 @@ import os
 import sys
 
 HARNESSING = "hmz.runtime.flowing.harnessing"
+# gpu-run's way to the broker. Landlock governs no Unix socket, so it is reached there anyway;
+# bubblewrap shows an agent only what it is granted.
+BROKER = "/workspace/.runs/gpu.sock"
 CACHES = (
     "/workspace/.cache",
     "/workspace/.triton",
@@ -70,6 +73,7 @@ def readable() -> tuple[str, ...]:
         ),
         "/workspace/TASK.md",
         "/workspace/.gitconfig",
+        BROKER,
     )
 
 
