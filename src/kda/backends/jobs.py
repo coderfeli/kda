@@ -124,8 +124,10 @@ _SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key")
 # Outputs of earlier runs, which no GPU job reads, and by far the largest files of a cell.
 _OUTPUT_SUFFIXES: tuple[str, ...] = (
     ".rocpd",
-    ".rocprof.csv",
-    ".rocprof-rep",
+    ".pftrace",
+    ".att",
+    "_results.db",
+    "_results.json",
     ".pyc",
     ".pyo",
 )

@@ -67,7 +67,7 @@ def _submission(root, files=None, entrypoint="solution/kernel.py", **row_changes
 def fake_builder(monkeypatch):
     def build(source_dir, kernel_builder, unique_id):
         package = next((source_dir / "torch-ext").iterdir())
-        variant = source_dir / "build/torch-cuda"
+        variant = source_dir / "build/torch-rocm"
         shutil.copytree(package, variant)
         (variant / "metadata.json").write_text(
             json.dumps({"id": f"_demo_{unique_id}", "digest": {"files": {}}})
@@ -77,7 +77,7 @@ def fake_builder(monkeypatch):
 
 
 def _load(hub_dir):
-    variant = hub_dir / "build/torch-cuda"
+    variant = hub_dir / "build/torch-rocm"
     metadata = json.loads((variant / "metadata.json").read_text())
     spec = importlib.util.spec_from_file_location(
         metadata["id"], variant / "__init__.py"
@@ -277,20 +277,21 @@ def test_export_includes_card_for_official_upload(tmp_path, fake_builder, custom
         assert "# demo-kernel" in readme
 
 
-def test_builder_separates_cuda_and_general_dependencies(tmp_path, fake_builder):
+def test_builder_separates_rocm_and_general_dependencies(tmp_path, fake_builder):
     arguments = _submission(tmp_path)
     with arguments[2].open("a") as config:
-        config.write('python_depends = ["einops", "nvidia-cutlass-dsl"]\n')
+        config.write('python_depends = ["einops", "flydsl"]\n')
     export.export_huggingface(*arguments)
     build = tomllib.loads((arguments[3] / "source/build.toml").read_text())
     assert build["general"]["python-depends"] == ["einops"]
-    assert build["general"]["cuda"]["python-depends"] == ["nvidia-cutlass-dsl"]
+    assert build["general"]["backends"] == ["rocm"]
+    assert build["general"]["rocm"]["python-depends"] == ["flydsl"]
     assert build["torch-noarch"]["cuda_capabilities"] == ["10.0"]
 
 
 def test_builder_does_not_claim_parent_repository_provenance(tmp_path, monkeypatch):
     commands = []
-    metadata_path = tmp_path / "metadata-cuda.json"
+    metadata_path = tmp_path / "metadata-rocm.json"
 
     def run(command, **kwargs):
         commands.append(command)
@@ -311,6 +312,7 @@ def test_builder_does_not_claim_parent_repository_provenance(tmp_path, monkeypat
     metadata = json.loads(metadata_path.read_text())
     assert metadata["provenance"] == {"kernel-builder": {"version": "test"}}
     assert len(commands) == 3
+    assert commands[1][-1] == "--backends=rocm"
 
 
 def test_real_kernel_builder_round_trip(tmp_path):
@@ -329,10 +331,10 @@ def test_real_kernel_builder_round_trip(tmp_path):
     assert (hub_dir / "build/CARD.md").read_text() == (
         hub_dir / "README.md"
     ).read_text()
-    variant = hub_dir / "build/torch-cuda"
+    variant = hub_dir / "build/torch-rocm"
     metadata = json.loads((variant / "metadata.json").read_text())
-    assert metadata["backend"] == {"type": "cuda", "archs": ["10.0"]}
-    assert metadata["python-depends"] == ["nvidia-cutlass-dsl"]
+    assert metadata["backend"]["type"] == "rocm"
+    assert metadata["python-depends"] == []
     # kernel-builder 0.19.3 adds provenance in a separate step.
     assert "kernel" not in metadata.get("provenance", {})
     for relative_path, digest in metadata["digest"]["files"].items():

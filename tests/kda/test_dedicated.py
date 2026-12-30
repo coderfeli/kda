@@ -102,23 +102,16 @@ def test_reservation_shares_the_broker_lock_and_releases_on_failure(
     unlock_card(fd)
 
 
-def test_resident_cuda_processes_prevent_judging(dedicated, monkeypatch):
-    from types import SimpleNamespace
-
-    shutdown = []
-    monkeypatch.setitem(
-        sys.modules,
-        "pynvml",
-        SimpleNamespace(
-            nvmlInit=lambda: None,
-            nvmlShutdown=lambda: shutdown.append(True),
-            nvmlDeviceGetHandleByUUID=lambda uuid: uuid,
-            nvmlDeviceGetComputeRunningProcesses=lambda handle: [123],
-        ),
-    )
+def test_resident_hip_processes_prevent_judging(dedicated, amd_host):
+    for _ in range(2):
+        amd_host.add_card()
+    amd_host.add_process(123, 0, queues=1)
     with pytest.raises(dedicated.EvaluationError, match="finish GPU commands"):
-        dedicated.require_idle_gpu("GPU-test")
-    assert shutdown == [True]
+        dedicated.require_idle_gpu(amd_host.uuid(0))
+    dedicated.require_idle_gpu(amd_host.uuid(1))
+    # Fail closed: a card nobody can name is not an idle one.
+    with pytest.raises(RuntimeError, match="no AMD GPU"):
+        dedicated.require_idle_gpu("GPU-absent")
 
 
 def test_incomplete_pause_resumes_without_killing_agent_children(

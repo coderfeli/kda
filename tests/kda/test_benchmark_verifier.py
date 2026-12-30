@@ -10,7 +10,7 @@ import statistics
 import sys
 import types
 from collections import namedtuple
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -168,29 +168,44 @@ def test_workload_ids_stay_whole_and_only_the_log_shortens_a_uuid(monkeypatch):
         pipeline._partition_stages(entries, ("ffffffff",))
 
 
-def test_cupti_timer_can_average_samples_and_keeps_median_default(monkeypatch):
+def test_the_timer_can_average_samples_and_keeps_median_default(monkeypatch):
     module = _load_bench_common(monkeypatch)
-    monkeypatch.setattr(module, "_reset_persisting_l2_cache", lambda: None)
-    monkeypatch.setattr(module, "_require_cupti", lambda: None)
-    floors = []
+    monkeypatch.setattr(module, "require_rocm_timer", lambda: "7.2")
+    module.torch.cuda.set_device = lambda device: None
+    module.torch.cuda.synchronize = lambda device: None
+    module.torch.cuda.CUDAGraph = lambda: SimpleNamespace(replay=lambda: "replayed")
+    module.torch.cuda.graph = nullcontext
+    floors, measured, samples = [], [], [1.0, 2.0, 9.0]
     monkeypatch.setattr(module, "_keep_card_busy", floors.append)
-    testing = types.ModuleType("flashinfer.testing")
-    testing.bench_gpu_time_with_cupti = lambda **kwargs: [1.0, 2.0, 9.0]
-    monkeypatch.setitem(sys.modules, "flashinfer.testing", testing)
 
-    assert module.time_fn(None, (), "cuda:0", 1, 3, use_cuda_graph=True) == (
-        2.0,
-        "cupti",
-    )
-    assert module.time_fn(
-        None, (), "cuda:0", 1, 3, use_cuda_graph=True, aggregate=statistics.mean
-    ) == (
-        4.0,
-        "cupti",
-    )
+    def measure(invoke, **settings):
+        measured.append((invoke(), settings))
+        return samples
+
+    monkeypatch.setattr(module, "_timer", lambda _: SimpleNamespace(measure=measure))
+    calls = []
+
+    def fn(*args):
+        calls.append(args)
+        return "called"
+
+    def timed(**options):
+        return module.time_fn(fn, (4,), "cuda:0", 1, 3, **options)
+
+    assert timed(use_cuda_graph=True) == (2.0, "rocm-event")
+    # Three calls compile and allocate, the fourth is captured, and only the graph is timed.
+    assert calls == [(4,)] * 4
+    assert measured == [("replayed", {"warmup": 1, "iters": 3, "replay": True})]
+    assert timed(use_cuda_graph=True, aggregate=statistics.mean) == (4.0, "rocm-event")
     assert len(floors) == 2
-    module.time_fn(None, (), "cuda:0", 1, 3, use_cuda_graph=True, keep_busy=False)
+    timed(use_cuda_graph=True, keep_busy=False)
     assert len(floors) == 2
+    timed(use_cuda_graph=False)
+    assert measured[-1] == ("called", {"warmup": 1, "iters": 3, "replay": False})
+    for bad in ([], [1.0, 0.0], [float("nan")]):
+        samples[:] = bad
+        with pytest.raises(RuntimeError, match="invalid timings"):
+            timed(use_cuda_graph=False)
 
 
 def test_safetensor_inputs_are_read_once_and_copied_per_call(monkeypatch):
@@ -953,94 +968,85 @@ def test_additive_and_contest_comparisons_have_distinct_boundaries():
         module.compare_outputs(got, ref, 0.01, 0.01, None, comparison="typo")
 
 
-def _geforce_bench_common(monkeypatch, ecc_mig_error: str):
-    """bench_common on a GeForce-like card whose ECC/MIG queries raise ``ecc_mig_error``."""
+def _bench_common_on_a_card(monkeypatch, amd_host, **device: str):
+    """bench_common on the second card of a host, with these files in its sysfs directory."""
     module = _load_bench_common(monkeypatch)
-    nvml = types.ModuleType("pynvml")
-    nvml.NVMLError = type("NVMLError", (Exception,), {})
-    nvml.NVMLError_NotSupported = type("NVMLError_NotSupported", (nvml.NVMLError,), {})
-    nvml.NVMLError_Unknown = type("NVMLError_Unknown", (nvml.NVMLError,), {})
-
-    def fail(handle):
-        raise getattr(nvml, ecc_mig_error)()
-
-    nvml.nvmlInit = nvml.nvmlShutdown = lambda: None
-    nvml.nvmlDeviceGetHandleByIndex = lambda index: index
-    nvml.nvmlDeviceGetEccMode = nvml.nvmlDeviceGetMigMode = fail
-    nvml.nvmlDeviceGetPciInfo = lambda handle: SimpleNamespace(busId=b"0:61:00.0")
-    nvml.nvmlDeviceGetUUID = lambda handle: "GPU-0"
-    nvml.nvmlDeviceGetName = lambda handle: "NVIDIA GeForce RTX 5090"
-    nvml.nvmlSystemGetDriverVersion = lambda: "580.82.07"
-    nvml.NVML_CLOCK_SM, nvml.NVML_CLOCK_MEM = 1, 2
-    nvml.nvmlDeviceGetMaxClockInfo = nvml.nvmlDeviceGetClockInfo = lambda h, c: 1
-    nvml.nvmlDeviceGetPowerManagementLimit = lambda handle: 575000
-    nvml.nvmlDeviceGetPerformanceState = lambda handle: 0
-    nvml.nvmlDeviceGetComputeMode = lambda handle: 0
-    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    amd_host.add_card()
+    amd_host.add_card(**device)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-
     module.torch.cuda.get_device_properties = lambda device: SimpleNamespace(
-        name="NVIDIA GeForce RTX 5090",
-        major=12,
-        minor=0,
+        name="AMD Instinct MI355X",
+        major=9,
+        minor=5,
         total_memory=1,
         multi_processor_count=1,
         L2_cache_size=1,
     )
-    module.torch.version = SimpleNamespace(cuda="13.0")
-    module.torch.__version__ = "2.12.1"
-    for name in (
-        "_nvcc_version",
-        "_cute_dsl_version",
-        "_python_packages_sha256",
-        "_cupti_python_version",
-    ):
+    module.torch.version = SimpleNamespace(hip="7.2")
+    module.torch.__version__ = "2.9.1"
+    for name in ("_hipcc_version", "_python_packages_sha256", "timer_version"):
         monkeypatch.setattr(module, name, lambda: "pinned")
-    monkeypatch.setattr(module, "_module_tree_sha256", lambda name: "pinned")
-    monkeypatch.setattr(module, "_flashinfer_identity", dict)
+    monkeypatch.setattr(module.amd_gpu, "driver_version", lambda: "6.16.6")
     return module
 
 
-def test_environment_records_features_the_gpu_lacks(monkeypatch) -> None:
-    module = _geforce_bench_common(monkeypatch, "NVMLError_NotSupported")
-
-    environment = module.capture_environment(SimpleNamespace(index=0))
-
-    assert environment["ecc_mode_current_pending"] == "not_supported"
-    assert environment["mig_mode_current_pending"] == "not_supported"
-
-
-def test_environment_rejects_failed_nvml_queries(monkeypatch) -> None:
-    module = _geforce_bench_common(monkeypatch, "NVMLError_Unknown")
-
-    with pytest.raises(module.EnvironmentMismatch, match="ecc_mode_current_pending"):
-        module.capture_environment(SimpleNamespace(index=0))
-
-
-def test_environment_records_what_only_some_tasks_use(monkeypatch) -> None:
-    """A TRT-LLM BMM manifest or a CuTe-DSL version is recorded, not required: a task
-    using neither still runs. The runtime and the timer (FlashInfer's) stay required."""
-    module = _load_bench_common(monkeypatch)
-    flashinfer = types.ModuleType("flashinfer")
-    flashinfer.__version__ = "0.6.1"
-    monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
-    monkeypatch.setitem(sys.modules, "flashinfer.artifacts", None)
-    assert module._flashinfer_identity() == {
-        "python_version": "0.6.1",
-        "trtllm_gen_bmm_path": "unavailable",
-        "trtllm_gen_bmm_manifest_sha256": "unavailable",
+def test_environment_identifies_the_card_and_what_it_does_not_say(
+    monkeypatch, amd_host
+) -> None:
+    module = _bench_common_on_a_card(
+        monkeypatch, amd_host, pp_dpm_sclk="0: 200Mhz *\n1: 2400Mhz\n"
+    )
+    expected = {
+        "gpu_uuid": amd_host.uuid(1),
+        "product_name": "AMD gfx950",
+        "gfx_arch": "gfx950",
+        "pci_bus_id": "0001:02:00.0",
+        "driver_version": "6.16.6",
+        "power_limit_mw": "not_supported",
+        "current_sm_clock_mhz": 200,
+        "max_sm_clock_mhz": 2400,
+        "current_memory_clock_mhz": "not_supported",
+        "max_memory_clock_mhz": "not_supported",
     }
-    monkeypatch.setitem(sys.modules, "flashinfer", None)
-    with pytest.raises(module.EnvironmentMismatch, match="FlashInfer version"):
-        module._flashinfer_identity()
+    environment = module.capture_environment(SimpleNamespace(index=1))
+    assert environment.items() >= expected.items()
+    assert environment["torch_hip_version"] == "7.2"
 
-    module = _geforce_bench_common(monkeypatch, "NVMLError_NotSupported")
-    monkeypatch.setattr(module, "_cute_dsl_version", lambda: "unknown")
-    environment = module.capture_environment(SimpleNamespace(index=0))
-    assert environment["cute_dsl_version"] == "unknown"
-    monkeypatch.setattr(module, "_cupti_python_version", lambda: "missing")
-    with pytest.raises(module.EnvironmentMismatch, match="cupti_python_version"):
-        module.capture_environment(SimpleNamespace(index=0))
+    # The same card as a container that holds no other, or HIP told of one, numbers it.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", amd_host.uuid(1))
+    by_uuid = module.capture_environment(SimpleNamespace(index=0))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    amd_host.render_node(0).unlink()
+    alone = module.capture_environment(SimpleNamespace(index=0))
+    assert by_uuid["gpu_uuid"] == alone["gpu_uuid"] == amd_host.uuid(1)
+
+
+def test_environment_rejects_a_card_the_driver_does_not_name(
+    monkeypatch, amd_host
+) -> None:
+    module = _bench_common_on_a_card(monkeypatch, amd_host)
+    with pytest.raises(module.EnvironmentMismatch, match="physical GPU '2'"):
+        module.capture_environment(SimpleNamespace(index=2))
+    monkeypatch.setattr(module.amd_gpu, "KFD", amd_host.kfd / "absent")
+    with pytest.raises(module.EnvironmentMismatch, match="physical GPU '1'"):
+        module.capture_environment(SimpleNamespace(index=1))
+
+
+@pytest.mark.parametrize(
+    ("name", "answer"),
+    [
+        ("_hipcc_version", "unavailable:FileNotFoundError"),
+        ("driver_version", "unknown"),
+    ],
+)
+def test_environment_requires_the_toolchain_and_the_driver(
+    monkeypatch, amd_host, name, answer
+) -> None:
+    module = _bench_common_on_a_card(monkeypatch, amd_host)
+    owner = module.amd_gpu if name == "driver_version" else module
+    monkeypatch.setattr(owner, name, lambda: answer)
+    with pytest.raises(module.EnvironmentMismatch, match=name.lstrip("_")):
+        module.capture_environment(SimpleNamespace(index=1))
 
 
 def test_graph_rebind_reference_takes_refreshed_non_floating_inputs(monkeypatch):

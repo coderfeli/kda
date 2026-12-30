@@ -16,6 +16,9 @@ from kda.tasks import (
 from kda.tasks.spec import KDA_RUNTIME_IMAGE
 
 SGLANG_IMAGE = "kda:sglang"
+# The built-in tasks' toolchains need CUDA: they do not list the ROCm languages.
+UPSTREAM_LANGUAGES = {"cute", "cuda", "triton", "tilelang", "tirx"}
+EXAMPLE = Path(__file__).parents[3] / "examples/custom_task_example/score_topk_selector"
 
 
 def test_discover_tasks_contains_strictly_the_eight_core_tasks() -> None:
@@ -31,7 +34,10 @@ def test_discover_tasks_contains_strictly_the_eight_core_tasks() -> None:
         "mixed_mla_decode_h64_d512_k8128_k4512",
     }
     assert all(isinstance(task, TaskSpec) for task in catalog.all().values())
-    assert all(set(task.languages) == set(LANGUAGES) for task in catalog.all().values())
+    assert all(
+        set(task.languages) == UPSTREAM_LANGUAGES for task in catalog.all().values()
+    )
+    assert set(LANGUAGES) == UPSTREAM_LANGUAGES | {"flydsl", "hip"}
 
 
 def test_resolve_task_rejects_unknown_task() -> None:
@@ -81,7 +87,7 @@ def test_task_setup_copies_docs_and_dispatches_workspace_builder(
 
 def _render(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, language: str):
     monkeypatch.setattr(task_utils, "stage_task_workspace", lambda *args: None)
-    work_dir = tmp_path / name / language
+    work_dir = tmp_path / Path(name).name / language
     Task.load(name, language=language).setup(work_dir)
     return (work_dir / "TASK.md").read_text()
 
@@ -113,6 +119,19 @@ def test_task_language_selects_the_agent_and_gpu_image(
         expected = SGLANG_IMAGE if "mla_" in name else image
         assert task.agent_image == task.runtime_image == expected
         assert marker in _render(monkeypatch, tmp_path, name, language)
+
+
+@pytest.mark.parametrize(
+    ("language", "marker"),
+    [("flydsl", "`flydsl.compiler.jit`"), ("hip", "compiled with `hipcc`")],
+)
+def test_the_rocm_languages_render_where_a_task_lists_them(
+    monkeypatch, tmp_path, language, marker
+):
+    assert marker in _render(monkeypatch, tmp_path, str(EXAMPLE), language)
+    assert Task.load(str(EXAMPLE), language=language).runtime_image == KDA_RUNTIME_IMAGE
+    with pytest.raises(ValueError, match=language):
+        Task.load("kda_forward", language=language)
 
 
 def test_kda_forward_documents_follow_the_language(
@@ -147,7 +166,7 @@ def test_mla_tasks_name_the_cells_kernel_language(
         "sparse_mla_prefill_h64_d512",
         "mixed_mla_decode_h64_d512_k8128_k4512",
     ):
-        for language in LANGUAGES:
+        for language in UPSTREAM_LANGUAGES:
             text = _render(monkeypatch, tmp_path, name, language)
             profile = Task.load(name, language=language).language
             assert f"({profile.title})" in text.splitlines()[0]

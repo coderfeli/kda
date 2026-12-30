@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -32,8 +34,20 @@ from kda.backends.executor import (
 
 @pytest.fixture(autouse=True)
 def _no_real_clock_readback(monkeypatch):
-    """The lock path reads the applied clock back with nvidia-smi: never from the test host's GPU."""
+    """The lock path reads the applied clock back from sysfs: never from the test host's GPU."""
     monkeypatch.setattr(gpu_clocks, "applied_sm_clock", lambda _gpu: None)
+
+
+_HIP_RELEASE = DockerExecutor._hip_release
+
+
+@pytest.fixture(autouse=True)
+def host(monkeypatch, amd_host):
+    """Eight cards, and images whose hipcc nobody runs a container to ask."""
+    for _ in range(8):
+        amd_host.add_card()
+    monkeypatch.setattr(DockerExecutor, "_hip_release", lambda _self, _image: "7.2")
+    return amd_host
 
 
 class _FakeContainer:
@@ -92,16 +106,11 @@ class _FakeClient:
         self,
         *,
         rootless: bool = True,
-        nvidia_runtime: bool = True,
-        cdi: list[str] | None = None,
         image_env: list[str] | None = None,
         factory=None,
     ) -> None:
         self._rootless = rootless
-        self.nvidia_runtime = nvidia_runtime
-        self.cdi = cdi  # the CDI devices the daemon lists; None: no CDI
         self._image_env = image_env or [
-            "CUDA_VERSION=13.2.0",
             "PYTHONPATH=/opt/site:/opt/extra",
         ]
         self._factory = factory
@@ -111,14 +120,7 @@ class _FakeClient:
         self.images = SimpleNamespace(get=self._get_image)
 
     def info(self) -> dict:
-        info = {
-            "SecurityOptions": ["name=rootless"] if self._rootless else [],
-            "Runtimes": {"runc": {}, **({"nvidia": {}} if self.nvidia_runtime else {})},
-        }
-        if self.cdi is not None:
-            info["CDISpecDirs"] = ["/etc/cdi", "/var/run/cdi"]
-            info["DiscoveredDevices"] = [{"Source": "cdi", "ID": i} for i in self.cdi]
-        return info
+        return {"SecurityOptions": ["name=rootless"] if self._rootless else []}
 
     def _get_image(self, _name: str):
         return SimpleNamespace(
@@ -152,7 +154,7 @@ def _patch_no_foreign(monkeypatch):
 
 
 def test_agent_and_judge_modes_build_distinct_isolation_and_pythonpath(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, host
 ):
     _patch_no_foreign(monkeypatch)
     rootful_client = _FakeClient(rootless=False)
@@ -214,26 +216,35 @@ def test_agent_and_judge_modes_build_distinct_isolation_and_pythonpath(
     assert res_job.provenance is not None
     assert res_job.provenance.runtime_digest == "sha256:deadbeef1234"
     assert res_job.provenance.gpu_model == "Test B200"
-    assert res_job.provenance.cuda_version == "13.2"
+    assert res_job.provenance.cuda_version == "7.2"
     assert ("out", "hello ") in outputs and ("err", "warn\n") in outputs
 
     job_c, judge_c = rootful_client.created
     assert job_c.removed and judge_c.removed
     assert job_c.kwargs["working_dir"] == "/workspace/repo/solution"
-    assert job_c.kwargs["cap_add"] == ["SYS_ADMIN"]
-    assert job_c.kwargs["command"][:2] == ["/usr/bin/setpriv", "--reuid"]
-    assert job_c.kwargs["command"][-2:] == [
+    assert job_c.kwargs["command"] == [
         "python3",
         "/workspace/repo/solution/kernel.py",
     ]
+    user = f"{os.getuid()}:{os.getgid()}"
+    for container, cards in ((job_c, (2, 3)), (judge_c, (2,))):
+        kwargs = container.kwargs
+        assert kwargs["user"] == user
+        assert kwargs["cap_drop"] == ["ALL"]
+        assert kwargs["security_opt"] == ["no-new-privileges"]
+        assert "cap_add" not in kwargs and "privileged" not in kwargs
+        assert kwargs["devices"] == [
+            f"{node}:{node}:rw" for node in host.device_nodes(*cards)
+        ]
+    # Its home, where compilers keep their caches: Docker alone would make it root's.
+    owner = f"uid={os.getuid()},gid={os.getgid()}"
+    assert owner in job_c.kwargs["tmpfs"]["/workspace"]
     assert "ANTHROPIC_API_KEY" not in job_c.kwargs["environment"]
     assert job_c.kwargs["environment"]["CUSTOM_VAR"] == "ok"
     assert job_c.kwargs["shm_size"] == "1g"
     assert job_c.kwargs["network_mode"] == "none"
 
     assert judge_c.kwargs["working_dir"] == "/workspace"
-    assert judge_c.kwargs["cap_drop"] == ["ALL"]
-    assert judge_c.kwargs["security_opt"] == ["no-new-privileges"]
     assert "PYTHONPATH" not in job_c.kwargs["environment"]
     assert (
         judge_c.kwargs["environment"]["PYTHONPATH"]
@@ -654,7 +665,7 @@ def test_image_is_inspected_for_every_run_and_run_by_its_digest(
         digest = next(digests)
         if isinstance(digest, Exception):
             raise digest
-        env = ["CUDA_VERSION=13.2.0", "PYTHONPATH=/opt/site"]
+        env = ["PYTHONPATH=/opt/site"]
         return SimpleNamespace(attrs={"Id": digest, "Config": {"Env": env}})
 
     client.images = SimpleNamespace(get=_get)
@@ -688,7 +699,7 @@ def test_image_is_inspected_for_every_run_and_run_by_its_digest(
         assert pythonpath == "/kda-resources:/opt/site"
 
 
-def test_default_pool_is_what_this_process_may_use(tmp_path: Path, monkeypatch):
+def test_default_pool_is_what_this_process_may_use(tmp_path: Path, monkeypatch, host):
     _patch_no_foreign(monkeypatch)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     assert DockerExecutor("img", _FakeClient()).capacity == 0
@@ -706,7 +717,9 @@ def test_default_pool_is_what_this_process_may_use(tmp_path: Path, monkeypatch):
             await executor.aclose()
 
     assert asyncio.run(_run()).attempts[0].gpus == ("5", "3")
-    assert client.created[0].kwargs["environment"]["NVIDIA_VISIBLE_DEVICES"] == "5,3"
+    assert client.created[0].kwargs["devices"] == [
+        f"{node}:{node}:rw" for node in host.device_nodes(5, 3)
+    ]
 
 
 def test_request_gives_up_on_its_gpu_after_lease_timeout(tmp_path: Path, monkeypatch):
@@ -738,9 +751,7 @@ def test_runtime_identity_names_the_image_digest_and_the_gpu_model(monkeypatch):
     digest: list[str] = ["sha256:old"]
     cards = {"0": ("B300", "615"), "1": ("B300", "615")}
     client.images = SimpleNamespace(
-        get=lambda _tag: SimpleNamespace(
-            attrs={"Id": digest[0], "Config": {"Env": ["CUDA_VERSION=13.2.0"]}}
-        )
+        get=lambda _tag: SimpleNamespace(attrs={"Id": digest[0], "Config": {"Env": []}})
     )
     monkeypatch.setattr(
         DockerExecutor, "_query_gpu_smi", staticmethod(lambda gpu: cards[gpu])
@@ -763,27 +774,17 @@ def test_runtime_identity_names_the_image_digest_and_the_gpu_model(monkeypatch):
     assert executor.runtime_identity() is None
 
 
-_BY_UUID = ["nvidia.com/gpu=GPU-uuid-2", "nvidia.com/gpu=GPU-uuid-6"]
-_BY_INDEX = ["nvidia.com/gpu=2", "nvidia.com/gpu=6"]
-
-
-@pytest.mark.parametrize(
-    ("nvidia_runtime", "cdi", "name"),
-    [
-        (True, None, None),
-        (False, _BY_INDEX + _BY_UUID, "nvidia.com/gpu=GPU-uuid-{}"),
-        (False, _BY_INDEX, "nvidia.com/gpu={}"),  # a spec that names cards by index
-        (False, [], "nvidia.com/gpu={}"),  # a daemon too old to list its devices
-    ],
-)
-def test_rootless_daemon_attaches_cards_by_its_nvidia_runtime_or_else_cdi(
-    tmp_path: Path, monkeypatch, nvidia_runtime: bool, cdi, name
+@pytest.mark.parametrize("unfenced", ["", "1"])
+@pytest.mark.parametrize("rootless", [True, False])
+def test_a_container_opens_its_leased_cards_and_no_other(
+    tmp_path: Path, monkeypatch, host, rootless: bool, unfenced: str
 ):
     _patch_no_foreign(monkeypatch)
+    monkeypatch.setenv("KDA_ALLOW_UNFENCED", unfenced)
     monkeypatch.setattr(
-        docker_backend, "device_uuids", lambda gpus: [f"GPU-uuid-{g}" for g in gpus]
+        docker_backend.amd_gpu, "device_groups", lambda nodes: [44, 992]
     )
-    client = _FakeClient(nvidia_runtime=nvidia_runtime, cdi=cdi)
+    client = _FakeClient(rootless=rootless)
     executor = DockerExecutor("img", client, gpus=["6", "2"], lock_dir=tmp_path)
     snap = tmp_path / "snap"
     snap.mkdir()
@@ -802,63 +803,32 @@ def test_rootless_daemon_attaches_cards_by_its_nvidia_runtime_or_else_cdi(
             await executor.aclose()
 
     assert [r.exit_code for r in asyncio.run(_run())] == [0, 0]
-    for container, cards in zip(client.created, (["6", "2"], ["6"]), strict=True):
+    for container, cards in zip(client.created, ((6, 2), (6,)), strict=True):
         kwargs = container.kwargs
-        if nvidia_runtime:
-            assert kwargs["runtime"] == "nvidia"
-            assert kwargs["environment"]["NVIDIA_VISIBLE_DEVICES"] == ",".join(cards)
-            assert "device_requests" not in kwargs
-        else:
-            assert "runtime" not in kwargs
-            # The image's NVIDIA_VISIBLE_DEVICES=all reaches no NVIDIA runtime.
-            assert kwargs["environment"]["NVIDIA_VISIBLE_DEVICES"] == "void"
-            (request,) = kwargs["device_requests"]
-            assert request.driver == "cdi"
-            assert request.device_ids == [name.format(g) for g in cards]
+        assert kwargs["devices"] == [
+            f"{node}:{node}:rw" for node in host.device_nodes(*cards)
+        ]
+        assert kwargs["group_add"] == ["44", "992"]
+        assert not {"runtime", "device_requests", "privileged"} & set(kwargs)
+        # The candidate's fence is given up only where the broker's operator said so.
+        assert kwargs["environment"].get("KDA_ALLOW_UNFENCED", "") == unfenced
 
 
-def test_a_rootless_daemon_is_asked_how_it_attaches_cards_on_every_container(
-    tmp_path: Path, monkeypatch
-):
-    monkeypatch.setattr(
-        docker_backend, "device_uuids", lambda gpus: [f"GPU-uuid-{g}" for g in gpus]
-    )
-    client = _FakeClient()
-    executor = DockerExecutor("img", client, gpus=["2"], lock_dir=tmp_path)
-    assert executor._rootless_gpus(["2"], {})["runtime"] == "nvidia"
-    # Reconfigured to CDI and restarted under a running broker.
-    client.nvidia_runtime, client.cdi = False, _BY_UUID
-    (request,) = executor._rootless_gpus(["2"], {})["device_requests"]
-    assert request.device_ids == ["nvidia.com/gpu=GPU-uuid-2"]
-    client.cdi = None
-    with pytest.raises(ExecutorConfigError, match="neither the nvidia runtime nor CDI"):
-        executor._rootless_gpus(["2"], {})
+def test_an_image_is_asked_its_hip_release_once(monkeypatch):
+    asked = []
 
+    def run(command, **_kwargs):
+        asked.append(command)
+        if len(asked) == 1:
+            raise subprocess.TimeoutExpired(command, 1)
+        return subprocess.CompletedProcess(command, 0, "HIP version: 7.2.26015-a\n", "")
 
-def test_cdi_names_a_card_by_index_only_where_this_process_numbers_cards_as_the_host(
-    monkeypatch,
-):
-    def by_uuid(gpus):
-        return [f"GPU-uuid-{g}" for g in gpus]
-
-    def no_nvml(gpus):
-        raise AssertionError("NVML is not needed")
-
-    def listing(names):
-        return {"DiscoveredDevices": [{"Source": "cdi", "ID": i} for i in names]}
-
-    # On the host device_ids gives indices; a daemon that lists nothing gets them unasked.
-    monkeypatch.setattr(docker_backend, "device_ids", list)
-    monkeypatch.setattr(docker_backend, "device_uuids", no_nvml)
-    assert docker_backend._cdi_names(["2"], {}) == ["nvidia.com/gpu=2"]
-    monkeypatch.setattr(docker_backend, "device_uuids", by_uuid)
-    with pytest.raises(ExecutorConfigError, match="name none of the leased cards"):
-        docker_backend._cdi_names(["2"], listing(["nvidia.com/gpu=6"]))
-    # In a Slurm job or a container this process's index 2 need not be the host's.
-    monkeypatch.setattr(docker_backend, "device_ids", by_uuid)
-    assert docker_backend._cdi_names(["2"], {}) == ["nvidia.com/gpu=GPU-uuid-2"]
-    with pytest.raises(ExecutorConfigError, match="name none of the leased cards"):
-        docker_backend._cdi_names(["2"], listing(_BY_INDEX))
+    monkeypatch.setattr(docker_backend.subprocess, "run", run)
+    executor = DockerExecutor("img", _FakeClient(), gpus=["0"])
+    releases = [_HIP_RELEASE(executor, "sha256:a") for _ in range(3)]
+    assert releases == ["unknown", "7.2", "7.2"]  # a failure is not remembered
+    assert len(asked) == 2
+    assert asked[0][-3:] == ["sha256:a", "hipcc", "--version"]
 
 
 def test_the_docker_backend_names_why_the_docker_sdk_did_not_import(monkeypatch):

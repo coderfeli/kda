@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).parents[2]
-GPU_UUID = "GPU-00000000-0000-0000-0000-000000000000"
+GPU_UUID = "GPU-000000000000ab00"
 JUDGE_ROOTS = ("/judge", "/opt/kda-source")
 
 
@@ -50,14 +51,13 @@ class _Cell:
         monkeypatch,
         backend: str,
         agents: str | None = None,
-        runtimes: str | None = None,
-        devices: str = "null",
-        cdi_dirs: str = '["/etc/cdi"]',
+        rootless: bool = False,
+        landlock: bool = True,
     ) -> None:
         stage = _load("stage_cells")
         self.root = tmp_path / "experiment"
         argv = [str(self.root), "s1", "kda_forward", "--gpus", "0"]
-        argv += ["--gpu", "gb300"]
+        argv += ["--gpu", "mi355x", "--language", "cuda"]
         if agents is not None:
             argv += ["--agents", agents]
         assert stage.main([*argv, "--backend", backend]) == 0
@@ -70,11 +70,34 @@ class _Cell:
         for name in ("workflows", "runtimes", "src"):
             (checkout / name).symlink_to(ROOT / name)
         (checkout / "datasets").mkdir()
-        # The preflight on stdin leases a GPU; all else is the real package.
+        # The preflight on stdin leases a GPU, and `-c` asks for one: of the stand-in host that
+        # AMD_HOST names. All else is the real package.
+        self.amd_host = tmp_path / "amd-host"
+        self.render_node = self.amd_host / "dri/renderD128"
+        node = self.amd_host / "kfd/topology/nodes/1"
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text("1000\n")
+        (node / "properties").write_text(
+            f"drm_render_minor 128\nunique_id {0xAB00}\ngfx_target_version 90500\n"
+        )
+        self.render_node.parent.mkdir()
+        self.render_node.touch()
+        prelude = (
+            "import pathlib; from kda.harness import amd_gpu; "
+            f"root = pathlib.Path({str(self.amd_host)!r}); "
+            'amd_gpu.KFD, amd_gpu.DRI = root / "kfd", root / "dri"'
+        )
         _script(
             checkout / ".venv/bin/python",
-            f'#!/bin/bash\nif [[ "$1" == - ]]; then touch "$4" "$4.lock"; exit; fi\n'
-            f'PYTHONPATH={ROOT / "src"} exec {sys.executable} "$@"\n',
+            f"""#!/bin/bash
+if [[ "$1" == - ]]; then touch "$4" "$4.lock"; exit; fi
+export PYTHONPATH={ROOT / "src"}
+if [[ "$1" == -c ]]; then
+  code={shlex.quote(prelude)}$'\\n'"$2"; shift 2
+  exec {sys.executable} -c "$code" "$@"
+fi
+exec {sys.executable} "$@"
+""",
         )
         self.argv_file = tmp_path / "docker-run"
         _script(
@@ -84,18 +107,16 @@ class _Cell:
             f'  run) printf "%s\\0" "$@" > {self.argv_file}; echo cid\n'
             f'    echo "agent running" > {self.dir}/.runs/dedicated-status ;;\n'
             "  inspect) echo true ;;\n"
-            # Given its runtimes, the daemon is a rootless one.
-            + (
-                f"  info) case $* in *Runtimes*) echo '{runtimes}' ;;"
-                f" *DiscoveredDevices*) echo '{devices}' ;;"
-                f" *CDISpecDirs*) echo '{cdi_dirs}' ;;"
-                " *) echo '[\"name=rootless\"]' ;; esac ;;\n"
-                if runtimes is not None
-                else ""
-            )
+            + ("  info) echo '[\"name=rootless\"]' ;;\n" if rootless else "")
             + "esac\n",
         )
-        _script(tmp_path / "bin/nvidia-smi", f"#!/bin/bash\necho {GPU_UUID}\n")
+        # Whether this kernel has Landlock is the test's to say.
+        _script(
+            tmp_path / "bin/grep",
+            "#!/bin/bash\n"
+            f'[[ "$*" == *security/lsm* ]] && exit {0 if landlock else 1}\n'
+            f'exec {shutil.which("grep")} "$@"\n',
+        )
         self.cellctl = checkout / "launcher/cellctl.sh"
         self.env = {
             **os.environ,
@@ -104,17 +125,24 @@ class _Cell:
             "DOCKER_HOST": "unix:///test/docker.sock",
         }
 
-    def control(self, command: str, *args: str) -> list[str]:
-        """Run one cellctl command; the arguments of the ``docker run`` it made."""
-        done = subprocess.run(
+    def run_cellctl(self, command: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             ["bash", str(self.cellctl), command, str(self.dir), *args],
             env=self.env,
             check=False,
             capture_output=True,
             text=True,
         )
-        assert done.returncode == 0, done.stderr
+
+    def docker_run(self) -> list[str]:
+        """The arguments of the last ``docker run``."""
         return self.argv_file.read_text().split("\0")[:-1]
+
+    def control(self, command: str, *args: str) -> list[str]:
+        """Run one cellctl command; the arguments of the ``docker run`` it made."""
+        done = self.run_cellctl(command, *args)
+        assert done.returncode == 0, done.stderr
+        return self.docker_run()
 
 
 def _mounts(argv: list[str]) -> list[tuple[str, str, str]]:
@@ -125,6 +153,10 @@ def _mounts(argv: list[str]) -> list[tuple[str, str, str]]:
             source, target, *mode = value.split(":")
             found.append((source, target, mode[0] if mode else "rw"))
     return found
+
+
+def _options(argv: list[str], flag: str) -> list[str]:
+    return [value for name, value in itertools.pairwise(argv) if name == flag]
 
 
 @pytest.fixture
@@ -146,7 +178,7 @@ def test_only_selected_skills_are_mounted_read_only(dedicated):
     assert mounts == {
         (f"/workspace/repo/{cli}/skills/{name}", "ro")
         for cli in (".claude", ".codex", ".kimi-code")
-        for name in ("sm100-hardware", "kernel-profiling")
+        for name in ("cdna4-isa", "kernel-profiling", "flydsl-kernel-authoring")
     }
 
 
@@ -276,70 +308,55 @@ def test_dedicated_agent_cannot_modify_the_bundled_runtime(monkeypatch):
     assert not fence.allows("/opt/humanize/venv", write=True)
 
 
-_NO_NVIDIA = '{"io.containerd.runc.v2":{},"runc":{}}'
-_BY_INDEX = '{"Source":"cdi","ID":"nvidia.com/gpu=0"}'
-_BY_UUID = f'{{"Source":"cdi","ID":"nvidia.com/gpu={GPU_UUID}"}}'
-
-
-@pytest.mark.parametrize(
-    ("runtimes", "devices", "attach"),
-    [
-        (
-            _NO_NVIDIA,
-            f"[{_BY_INDEX},{_BY_UUID}]",
-            ["--device", f"nvidia.com/gpu={GPU_UUID}"],
-        ),
-        # A spec that names cards by index, and a daemon too old to list its devices.
-        (_NO_NVIDIA, f"[{_BY_INDEX}]", ["--device", "nvidia.com/gpu=0"]),
-        (_NO_NVIDIA, "null", ["--device", "nvidia.com/gpu=0"]),
-        ('{"nvidia":{},"runc":{}}', "null", ["--runtime", "nvidia"]),
-    ],
-)
-def test_a_rootless_dedicated_cell_gets_its_card_through_cdi_without_the_nvidia_runtime(
-    tmp_path, monkeypatch, runtimes, devices, attach
-):
-    cell = _Cell(tmp_path, monkeypatch, "dedicated", runtimes=runtimes, devices=devices)
+@pytest.mark.parametrize("rootless", [True, False])
+def test_a_dedicated_cell_opens_its_one_card(tmp_path, monkeypatch, rootless):
+    cell = _Cell(tmp_path, monkeypatch, "dedicated", rootless=rootless)
     try:
         argv = cell.control("start")
     finally:
         cell.control("stop")
-    assert argv[argv.index("--user") + 1] == "0:0"
-    assert attach in list(map(list, itertools.pairwise(argv)))
-    assert ["--runtime", "runc"] not in list(map(list, itertools.pairwise(argv)))
-    assert "--gpus" not in argv
+    user = "0:0" if rootless else f"{os.getuid()}:{os.getgid()}"
+    assert _options(argv, "--user") == [user]
+    assert _options(argv, "--device") == ["/dev/kfd", str(cell.render_node)]
+    # The groups of the device nodes, which the agent's user must be in to open them.
+    group = cell.render_node.stat().st_gid
+    assert group == 0 or str(group) in _options(argv, "--group-add")
+    assert _options(argv, "--gpu") == [GPU_UUID]
+    assert not {"--gpus", "--runtime", "--privileged"} & set(argv)
 
 
-def test_a_rootless_dedicated_cell_without_the_nvidia_runtime_or_cdi_does_not_start(
-    tmp_path, monkeypatch
-):
-    cell = _Cell(tmp_path, monkeypatch, "dedicated", runtimes=_NO_NVIDIA, cdi_dirs="[]")
-    done = subprocess.run(
-        ["bash", str(cell.cellctl), "start", str(cell.dir)],
-        env=cell.env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+def test_a_dedicated_cell_whose_card_is_absent_does_not_start(tmp_path, monkeypatch):
+    cell = _Cell(tmp_path, monkeypatch, "dedicated")
+    shutil.rmtree(cell.amd_host / "kfd/topology/nodes/1")
+    done = cell.run_cellctl("start")
     assert done.returncode != 0
-    assert "neither the nvidia runtime nor CDI" in done.stderr
+    assert "cellctl: cannot resolve GPU 0" in done.stderr
     # Only the preflight container ran. It holds no GPU and sees no credentials.
-    check = cell.argv_file.read_text().split("\0")
+    check = cell.docker_run()
     assert "--check-runtime" in check
-    assert check[check.index("--runtime") + 1] == "runc"
-    assert check[check.index("--network") + 1] == "none"
+    assert _options(check, "--runtime") == ["runc"]
+    assert _options(check, "--network") == ["none"]
     assert "--gpus" not in check and "--device" not in check
     assert [target for _, target, _ in _mounts(check)] == ["/workspace/.boot"]
 
 
-def test_a_broker_cell_agent_container_runs_without_the_nvidia_runtime(
-    tmp_path, monkeypatch
-):
-    # A daemon whose default runtime is nvidia would otherwise hand it every card the image's
-    # NVIDIA_VISIBLE_DEVICES=all names.
+def test_a_broker_cell_agent_container_holds_no_gpu(tmp_path, monkeypatch):
     argv = _Cell(tmp_path, monkeypatch, "docker").control("exec", "true")
-    assert ["--runtime", "runc"] in list(map(list, itertools.pairwise(argv)))
-    assert not {"--gpus", "--device"} & set(argv)
-    assert not [a for a in argv if a.startswith("NVIDIA_VISIBLE_DEVICES=")]
+    assert _options(argv, "--runtime") == ["runc"]
+    assert not {"--gpus", "--device", "--group-add", "--privileged"} & set(argv)
+    assert not [a for a in argv if "/dev/kfd" in a or "/dev/dri" in a]
+
+
+@pytest.mark.parametrize("landlock", [True, False])
+def test_only_a_kernel_without_landlock_loosens_the_container_for_bubblewrap(
+    tmp_path, monkeypatch, landlock
+):
+    cell = _Cell(tmp_path, monkeypatch, "docker", landlock=landlock)
+    argv = cell.control("exec", "true")
+    assert _options(argv, "--cap-add") == ["SYS_PTRACE"]
+    assert _options(argv, "--security-opt") == (
+        [] if landlock else ["seccomp=unconfined", "systempaths=unconfined"]
+    )
 
 
 def test_an_agent_only_reads_the_results_of_a_broker_cell(tmp_path, monkeypatch):
@@ -393,6 +410,34 @@ def test_an_unnamed_agy_role_mounts_only_the_hosts_agy_token(tmp_path, monkeypat
             "rw",
         )
     ]
+
+
+@pytest.mark.parametrize("ca", [True, False])
+def test_a_pi_role_gets_a_copy_of_its_models_and_the_gateways_certificate(
+    tmp_path, monkeypatch, ca
+):
+    cell = _Cell(
+        tmp_path, monkeypatch, "docker", agents="-a agent=pi/gateway/some-model:high"
+    )
+    home = tmp_path / "pi-home"
+    home.mkdir()
+    (home / "models.json").write_text('{"providers": {}}\n')
+    (home / "auth.json").write_text("{}\n")
+    if ca:
+        (home / "ca.pem").write_text("certificate\n")
+    cell.env["KDA_PI_HOME"] = str(home)
+
+    argv = cell.control("exec", "true")
+    copy = cell.dir / ".pi/agent/models.json"
+    assert copy.read_text() == (home / "models.json").read_text()
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+    # Nothing of the account's directory is mounted but the certificate.
+    mounted = [m for m in _mounts(argv) if Path(m[0]).is_relative_to(home)]
+    trusted = "NODE_EXTRA_CA_CERTS=/etc/kda-pi-ca.pem" in _options(argv, "-e")
+    assert trusted is ca
+    assert mounted == (
+        [(str(home / "ca.pem"), "/etc/kda-pi-ca.pem", "ro")] if ca else []
+    )
 
 
 def _hmzs_python(tmp_path: Path) -> Path:

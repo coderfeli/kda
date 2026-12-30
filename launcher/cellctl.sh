@@ -310,7 +310,7 @@ PY
     read -r gpu_uuid render_node < <("$PY" -c 'import sys
 from kda.harness import amd_gpu
 card = amd_gpu.card(sys.argv[1])
-print(card.uuid, card.render_node)' "$GPU")
+print(card.uuid, card.render_node)' "$GPU" 2>/dev/null) || true
     [[ "$gpu_uuid" == GPU-* && -n "$render_node" ]] || { echo "cellctl: cannot resolve GPU $GPU" >&2; return 1; }
     mkdir -p "$judge/work" "$cells_root/.judge/per_workload" "$cells_root/.judge/accuracy"
     # The judge shares this container with the agent it judges. launch.py keeps every agent turn out

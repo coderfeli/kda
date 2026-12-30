@@ -68,7 +68,7 @@ def test_lock_released_after_block(tmp_path):
 
 def test_raising_occupancy_does_not_leak_lock(tmp_path):
     def boom(gpu):
-        raise RuntimeError("nvml boom")
+        raise RuntimeError("probe boom")
 
     with (
         pytest.raises(RuntimeError),
@@ -139,43 +139,6 @@ def test_concurrent_groups_never_overlap(tmp_path):
             pass
 
 
-def test_slurm_discovery_resolves_cuda_ordinals_to_physical_cards(monkeypatch):
-    import json
-    import sys
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    from kda.judge import gpu_lease
-
-    monkeypatch.setenv("SLURM_JOB_ID", "123")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    cards = {"GPU-first": 3, "GPU-second": 7}
-    calls = []
-
-    def probe(command, **kwargs):
-        calls.append(command)
-        return SimpleNamespace(stdout=json.dumps(["first", "second"]))
-
-    nvml = SimpleNamespace(
-        nvmlInit=lambda: None,
-        nvmlShutdown=lambda: None,
-        nvmlDeviceGetHandleByUUID=lambda value: cards[value],
-        nvmlDeviceGetIndex=lambda handle: handle,
-        nvmlDeviceGetHandleByIndex=lambda index: index,
-        nvmlDeviceGetUUID=lambda handle: next(
-            uuid for uuid, index in cards.items() if index == handle
-        ),
-    )
-    monkeypatch.setitem(sys.modules, "pynvml", nvml)
-    monkeypatch.setattr(gpu_lease.subprocess, "run", probe)
-    assert gpu_lease.visible_gpu_indices(cuda_python=Path("/opt/gpu/bin/python")) == [
-        3,
-        7,
-    ]
-    assert calls[0][0] == "/opt/gpu/bin/python"
-    assert gpu_lease.cuda_visible_devices([3, 7]) == "GPU-first,GPU-second"
-
-
 def test_empty_visible_devices_never_expands_to_host_gpus(monkeypatch):
     from kda.judge.gpu_lease import visible_gpu_indices
 
@@ -183,82 +146,55 @@ def test_empty_visible_devices_never_expands_to_host_gpus(monkeypatch):
     assert visible_gpu_indices() == []
 
 
-def test_mig_slice_is_never_leased_as_a_physical_card(monkeypatch):
-    import sys
-    from types import SimpleNamespace
+@pytest.fixture
+def container(amd_host, monkeypatch):
+    """A process holding cards 1 and 3 of a host's four."""
+    for name in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for index in range(4):
+        amd_host.add_card(opens=index in (1, 3))
+    return amd_host
 
+
+def test_a_process_leases_the_cards_it_can_open(container, monkeypatch):
     from kda.judge.gpu_lease import visible_gpu_indices
 
-    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-slice,GPU-card")
-    monkeypatch.setitem(
-        sys.modules,
-        "pynvml",
-        SimpleNamespace(
-            nvmlInit=lambda: None,
-            nvmlShutdown=lambda: None,
-            nvmlDeviceGetHandleByUUID=lambda uuid: {"GPU-card": 4}.get(uuid, 0),
-            nvmlDeviceGetIndex=lambda handle: handle,
-        ),
-    )
-    assert visible_gpu_indices() == [4]
+    assert visible_gpu_indices() == [1, 3]
+    # HIP numbers the cards of this process from 0; a UUID names one wherever it is.
+    for visible, cards in (
+        ("1", [3]),
+        ("1,0", [3, 1]),
+        (container.uuid(3), [3]),
+        (container.uuid(2), []),  # another's card
+        ("2", []),
+    ):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        assert visible_gpu_indices() == cards, visible
 
 
-def test_slurm_allocation_that_cannot_be_resolved_never_expands(monkeypatch):
-    import sys
-    from pathlib import Path
+def test_a_job_is_told_its_cards_as_hip_numbers_them(container):
+    from kda.judge import gpu_lease
 
-    from kda.judge.gpu_lease import NoGpuAvailable, visible_gpu_indices
-
-    monkeypatch.setenv("SLURM_JOB_ID", "123")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    with pytest.raises(NoGpuAvailable, match="name them explicitly"):
-        visible_gpu_indices(cuda_python=Path(sys.executable).with_name("no-python"))
+    assert gpu_lease.cuda_visible_devices([3, 1]) == "1,0"
+    assert gpu_lease.gpu_uuids([3, 1]) == [container.uuid(3), container.uuid(1)]
 
 
-@pytest.mark.parametrize("nvidia_visible", ["GPU-assigned", "void"])
-def test_container_lease_preserves_uuid_when_cuda_renumbers_devices(
-    monkeypatch, nvidia_visible
+def test_a_slurm_job_never_leases_a_named_card_outside_its_allocation(
+    container, monkeypatch, tmp_path
 ):
-    import sys
-    from types import SimpleNamespace
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    lease = {"lock_dir": tmp_path, "occupancy": _occ(set())}
+    with exclusive_gpus(gpu_indices=[0, 3], **lease) as gpus:
+        assert gpus == [3]
+    with pytest.raises(NoGpuAvailable), exclusive_gpus(gpu_indices=[0], **lease):
+        pass
 
+
+def test_a_host_without_the_kfd_driver_has_no_gpu(monkeypatch, tmp_path):
+    from kda.harness import amd_gpu
     from kda.judge import gpu_lease
 
-    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-assigned")
-    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", nvidia_visible)
-    monkeypatch.setitem(
-        sys.modules,
-        "pynvml",
-        SimpleNamespace(
-            nvmlInit=lambda: None,
-            nvmlShutdown=lambda: None,
-            nvmlDeviceGetHandleByUUID=lambda uuid: 3,
-            nvmlDeviceGetIndex=lambda handle: handle,
-            nvmlDeviceGetHandleByIndex=lambda index: index,
-            nvmlDeviceGetUUID=lambda handle: "GPU-assigned",
-        ),
-    )
-    assert gpu_lease.visible_gpu_indices() == [3]
-    assert gpu_lease.cuda_visible_devices([3]) == "GPU-assigned"
-
-
-def test_gpu_uuids_follow_the_given_nvml_indices(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-
-    from kda.judge import gpu_lease
-
-    uuids = {2: b"GPU-two", 5: "GPU-five"}  # older NVML bindings answer in bytes
-    monkeypatch.setitem(
-        sys.modules,
-        "pynvml",
-        SimpleNamespace(
-            nvmlInit=lambda: None,
-            nvmlShutdown=lambda: None,
-            nvmlDeviceGetHandleByIndex=lambda index: index,
-            nvmlDeviceGetUUID=uuids.__getitem__,
-        ),
-    )
-    assert gpu_lease.gpu_uuids([5, 2]) == ["GPU-five", "GPU-two"]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(amd_gpu, "KFD", tmp_path / "absent")
+    assert gpu_lease.visible_gpu_indices() == []
+    assert gpu_lease.cuda_visible_devices([2]) == "2"

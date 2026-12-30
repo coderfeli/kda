@@ -32,7 +32,7 @@ def test_try_lock_card_is_exclusive_and_releasable(tmp_path):
 
 
 def test_foreign_pids_fails_open_on_probe_error():
-    # An out-of-range index (or a GPU-less host) makes the NVML probe raise; the
+    # An out-of-range index (or a GPU-less host) makes the KFD probe raise; the
     # helper must swallow it and return [] so the lease still functions rather
     # than crash. Deterministic on both CPU and GPU hosts.
     assert gpu_locks.foreign_pids(999_999) == []

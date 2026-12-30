@@ -241,7 +241,7 @@ def test_submit_copies_the_workspace_once_and_skips_profiler_reports(
 ) -> None:
     profiles = cell / "repo" / "profiles"
     (profiles / "run").mkdir(parents=True)
-    (profiles / "run" / "full.ncu-rep").write_bytes(b"a profile")
+    (profiles / "run" / "full.rocpd").write_bytes(b"a profile")
     (profiles / "run" / "notes.md").write_text("bottleneck\n")
     (cell / "repo" / "kernel.py").write_text("VERSION = 1\n")
     second_copy = threading.Event()

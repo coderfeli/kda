@@ -85,12 +85,13 @@ def test_smoke_e2e_async_gpu_run_and_async_judge_for_builtin_and_external_task(
             "--skills",
             "",
             "--gpu",
-            "gb300",
+            "mi355x",
         ]
     else:
         task_name = "kda_forward"
         stage_argv = [str(exp), "s1", task_name, "--gpus", "0", "--skills", ""]
-        stage_argv += ["--gpu", "gb300"]
+        stage_argv += ["--gpu", "mi355x"]
+    stage_argv += ["--language", "cuda"]
 
     assert stage_cells_mod.main(stage_argv) == 0
     (cell,) = exp.glob(f"{task_name}/*/*/s1")
@@ -280,6 +281,8 @@ def test_smoke_e2e_dedicated_backend_stages_and_blocks_synchronously(
                 str(exp),
                 "s1",
                 "moe",
+                "--language",
+                "cuda",
                 "--backend",
                 "dedicated",
                 "--gpus",
@@ -287,7 +290,7 @@ def test_smoke_e2e_dedicated_backend_stages_and_blocks_synchronously(
                 "--skills",
                 "",
                 "--gpu",
-                "gb300",
+                "mi355x",
             ]
         )
         == 0

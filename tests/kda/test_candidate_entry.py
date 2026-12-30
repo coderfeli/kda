@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections import namedtuple
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -22,6 +23,8 @@ def _load_worker(monkeypatch):
     torch.no_grad = lambda: None
     torch.device = lambda text: text
     torch.cuda = SimpleNamespace()
+    # Bound as the worker is imported; a test that allocates says how.
+    torch.empty_strided = lambda *args, **like: torch.allocate(*args, **like)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(
         sys.modules, "torch.multiprocessing", ModuleType("torch.multiprocessing")
@@ -109,11 +112,12 @@ def test_dsa_uses_the_longest_valid_row_not_the_padded_width(monkeypatch):
 def test_batch_discloses_sample_only_after_timing_and_counts_all_calls(monkeypatch):
     worker = _load_worker(monkeypatch)
     sent = []
-    count = worker._CUPTI_ESTIMATION_CALLS + 3
+    warmup = 2
+    count = warmup + 3
 
     def messages():
         for i in range(count):
-            k = i - worker._CUPTI_ESTIMATION_CALLS
+            k = i - warmup
             step = {"call_index": i, "timed_index": k if k >= 0 else None}
             yield dict(status="need_input", **step)
             yield dict(status="iteration_complete", call_wall_ms=2.0, **step)
@@ -134,9 +138,80 @@ def test_batch_discloses_sample_only_after_timing_and_counts_all_calls(monkeypat
     result = worker.CandidateWorker.time_batch(
         client,
         lambda i, k: ((i,), k),
-        warmup=0,
+        warmup=warmup,
         iters=3,
         capture_index=1,
     )
-    assert result[0] == 4.0
+    assert result[:2] == (4.0, "rocm-event")
     assert result[3:5] == ("checked", 1)
+
+
+def test_the_worker_runs_on_its_own_copies_of_the_shared_inputs(monkeypatch):
+    worker = _load_worker(monkeypatch)
+
+    class Tensor(worker.torch.Tensor):
+        dtype = "float32"
+
+        def __init__(self, size, stride, dtype="float32", device="cuda:0"):
+            self._size, self._stride, self.device = size, stride, device
+            self.is_cuda = device != "cpu"
+            self.source = None
+
+        def size(self):
+            return self._size
+
+        def stride(self):
+            return self._stride
+
+        def copy_(self, source):
+            self.source = source
+            return self
+
+        def clone(self):
+            return Tensor((), ()).copy_(self)
+
+    worker.torch.allocate = Tensor
+    Pair = namedtuple("Pair", "a b")
+    shared = Tensor((2, 3), (1, 2))  # a transposed layout
+    broadcast = Tensor((4, 3), (0, 1))
+    host = Tensor((2,), (1,), device="cpu")
+
+    copied = worker._own_copy(([shared, 7], {"k": Pair(broadcast, host)}))
+
+    ([own, number], named) = copied
+    assert type(copied) is tuple and type(named["k"]) is Pair and number == 7
+    assert own is not shared and own.source is shared
+    assert (own.size(), own.stride()) == ((2, 3), (1, 2))
+    assert named["k"].a is not broadcast and named["k"].a.source is broadcast
+    assert named["k"].b is host  # not shared memory of a card
+
+
+@pytest.mark.parametrize(
+    ("allowed", "landlock", "fenced"),
+    [("1", False, False), ("1", True, True), ("", False, True)],
+)
+def test_a_candidate_is_unfenced_only_on_request_and_without_landlock(
+    monkeypatch, tmp_path, capsys, allowed, landlock, fenced
+):
+    worker = _load_worker(monkeypatch)
+    for name in ("HOME", "TMPDIR", "XDG_CACHE_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))  # _confine points them at its scratch
+    monkeypatch.setenv("KDA_ALLOW_UNFENCED", allowed)
+    monkeypatch.setattr(worker.tempfile, "tempdir", None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    listdir = worker.os.listdir
+    monkeypatch.setattr(
+        worker.os,
+        "listdir",
+        lambda path=".": ["1"] if path == "/proc/self/task" else listdir(path),
+    )
+    drawn = []
+    monkeypatch.setattr(worker.fence, "available", lambda: landlock)
+    monkeypatch.setattr(worker.fence, "confine", lambda **paths: drawn.append(paths))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    worker._confine(tmp_path / "submission/kernel.py", scratch)
+
+    assert len(drawn) == fenced
+    assert ("runs unfenced" in capsys.readouterr().err) is not fenced

@@ -1384,6 +1384,7 @@ def test_upload_digest_follows_what_rsync_uploads(tmp_path: Path) -> None:
     (tree / "link").symlink_to("sub/a.py")
     assert digest() == base
     seen = {base}
+    time.sleep(0.05)  # a same-size edit within one clock tick keeps the file's identity
     (tree / "sub/a.py").write_text("b")
     seen.add(digest())
     (tree / "sub/a.py").chmod(0o755)

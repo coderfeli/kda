@@ -12,11 +12,9 @@ ROOT = Path(__file__).parents[2] / "skills"
 
 def test_registry_matches_the_bundled_skills():
     names = {path.parent.name for path in ROOT.glob("*/SKILL.md")}
-    assert (
-        names
-        == set(skills.SKILLS)
-        == {"sm90-hardware", "sm100-hardware", "kernel-profiling"}
-    )
+    assert names == set(skills.SKILLS)
+    for gpu in skills.GPU_TARGETS:
+        assert set(skills.default_skills(gpu)) <= names
     for name in names:
         assert f"name: {name}\n" in (ROOT / name / "SKILL.md").read_text()
 
@@ -28,18 +26,18 @@ def test_explicit_selection():
         "kernel-profiling",
     )
     with pytest.raises(ValueError, match="one hardware skill"):
-        skills.parse_skills("sm90-hardware,sm100-hardware")
+        skills.parse_skills("cdna3-isa,cdna4-isa")
     with pytest.raises(ValueError, match="unknown skill"):
         skills.parse_skills("../other")
 
 
-def test_snapshot_preserves_probes_and_reference_data(tmp_path):
-    names = skills.default_skills("b300")
+def test_snapshot_preserves_scripts_and_reference_data(tmp_path):
+    names = skills.default_skills("mi355x")
     skills.snapshot_skills(ROOT, tmp_path, names)
-    probes = tmp_path / "sm100-hardware/scripts"
-    assert (probes / "mma_cost.cu").is_file()
-    assert (probes / "recorded/mma_cost.out").is_file()
-    assert (tmp_path / "kernel-profiling/reference/ncu.md").is_file()
+    assert (tmp_path / "cdna4-isa/chapters/ch12-instructions.md").is_file()
+    assert not (tmp_path / "cdna3-isa").exists()
+    assert (tmp_path / "flydsl-kernel-authoring/references/layout-algebra.md").is_file()
+    assert (tmp_path / "kernel-profiling/reference/metric-names.md").is_file()
     assert (tmp_path / "kernel-profiling/scripts/analyze_reports.py").is_file()
 
 
@@ -53,7 +51,7 @@ def test_missing_skill_content_is_refused(tmp_path):
 
 
 def test_manual_staging_copies_the_skills_into_each_agent_directory(tmp_path):
-    sources = [ROOT / name for name in skills.default_skills("h200")]
+    sources = [ROOT / name for name in skills.default_skills("mi325x")]
     skills.stage_skills(tmp_path, sources)
     for destination in (".claude/skills", ".codex/skills", ".kimi-code/skills"):
         for source in sources:

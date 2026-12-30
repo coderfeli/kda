@@ -98,24 +98,30 @@ def _import_harness_with_fake_torch(monkeypatch, repo_root: Path):
 
 
 def test_bench_common_choose_device_supports_uuid_and_index(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, amd_host
 ) -> None:
     bench_common, _ = _import_harness_with_fake_torch(monkeypatch, tmp_path)
     monkeypatch.setattr(bench_common, "_deny_process_inspection", lambda: None)
-    nvidia_rows = (
-        "0, GPU-aaaa-0000, 12000, 50\n"
-        "1, GPU-bbbb-1111, 100, 0\n"
-        "2, GPU-cccc-2222, 50, 0\n"
-    )
-    monkeypatch.setattr(
-        bench_common.subprocess, "check_output", lambda *a, **kw: nvidia_rows
-    )
+    for used_mib, busy in ((12000, 50), (100, 0), (50, 0)):
+        amd_host.add_card(
+            mem_info_vram_used=f"{used_mib << 20}\n", gpu_busy_percent=f"{busy}\n"
+        )
 
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa-0000,GPU-bbbb-1111")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert bench_common.choose_device("auto") == "cuda:2"
+
+    # An answer is an ordinal among the devices HIP was told of.
+    uuids = f"{amd_host.uuid(0)},{amd_host.uuid(1)}"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", uuids)
     assert bench_common.choose_device("auto") == "cuda:1"
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
     assert bench_common.choose_device("auto") == "cuda:0"
+
+    # In a container that holds cards 1 and 2 alone, they are devices 0 and 1.
+    amd_host.render_node(0).unlink()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert bench_common.choose_device("auto") == "cuda:1"
 
 
 def test_bench_common_task_local_manifest_and_trace_judge_fast(

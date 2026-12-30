@@ -29,11 +29,17 @@ def stage_cells():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    # --gpu is required: a test that does not name a GPU stages for a GB300.
+    # --gpu is required, and the built-in tasks do not list the default language: a test that
+    # names neither stages a CUDA C++ cell for an MI355X.
     main = module.main
-    module.main = lambda argv: main(
-        argv if "--gpu" in argv else [*argv, "--gpu", "gb300"]
-    )
+
+    def staged(argv):
+        for flag, value in (("--gpu", "mi355x"), ("--language", "cuda")):
+            if flag not in argv:
+                argv = [*argv, flag, value]
+        return main(argv)
+
+    module.main = staged
     return module
 
 
@@ -57,7 +63,9 @@ def test_a_cell_is_staged_with_its_judge_state_outside_it(stage_cells, tmp_path)
     token = _env(cell)["JUDGE_TOKEN"]
     assert token == cell.resolve().name and len(token) == 13
     assert (cell / "TASK.md").is_file() and (cell / "repo/AGENTS.md").is_file()
-    assert "--lock-clock" in (cell / "repo/AGENTS.md").read_text()
+    agents_md = (cell / "repo/AGENTS.md").read_text()
+    assert "GPU clocks cannot be locked" in agents_md
+    assert "--lock-clock" not in agents_md
     assert _env(cell) == {
         "BACKEND": "docker",
         "GPU": "0,1",
@@ -122,32 +130,43 @@ def test_only_local_flows_can_be_staged(stage_cells, tmp_path):
             stage_cells.main(argv)
 
 
+def test_cells_are_flydsl_unless_a_language_is_named(stage_cells, tmp_path):
+    assert stage_cells.LANGUAGE == "flydsl"
+    # A built-in task does not list it.
+    argv = [str(tmp_path / "e"), "s1", "kda_forward", "--language", "flydsl"]
+    with pytest.raises(SystemExit, match="flydsl"):
+        stage_cells.main(argv)
+    assert not (tmp_path / "e").exists()
+
+
 @pytest.mark.parametrize(
     "gpu,arch,hardware",
     [
-        ("h100", "sm_90a", "sm90-hardware"),
-        ("h200", "sm_90a", "sm90-hardware"),
-        ("b200", "sm_100a", "sm100-hardware"),
-        ("gb200", "sm_100a", "sm100-hardware"),
-        ("b300", "sm_103a", "sm100-hardware"),
-        ("gb300", "sm_103a", "sm100-hardware"),
+        ("mi300x", "gfx942", "cdna3-isa"),
+        ("mi308x", "gfx942", "cdna3-isa"),
+        ("mi325x", "gfx942", "cdna3-isa"),
+        ("mi350x", "gfx950", "cdna4-isa"),
+        ("mi355x", "gfx950", "cdna4-isa"),
     ],
 )
-def test_gpu_selects_the_arch_and_two_local_skills(
+def test_gpu_selects_the_arch_and_the_local_skills(
     stage_cells, tmp_path, gpu, arch, hardware
 ):
     root = tmp_path / "experiment"
     task = ROOT / "examples/custom_task_example/score_topk_selector"
-    assert (
-        stage_cells.main([str(root), "s1", str(task), "--gpu", gpu, "--gpus", "0"]) == 0
-    )
+    argv = [str(root), "s1", str(task), "--gpu", gpu, "--gpus", "0"]
+    assert stage_cells.main([*argv, "--language", stage_cells.LANGUAGE]) == 0
     (cell,) = root.glob("score_topk_selector/*/*/s1")
     repo = cell / "repo"
-    names = [hardware, "kernel-profiling"]
+    names = [hardware, "kernel-profiling", "flydsl-kernel-authoring"]
+    assert "FlyDSL" in (cell / "TASK.md").read_text()
     assert _env(cell)["SKILLS"] == ",".join(names)
     assert sorted(p.name for p in (root / ".skills").iterdir()) == sorted(names)
     agents = (repo / "AGENTS.md").read_text()
-    assert f"build for {arch}" in agents
+    assert (
+        f"GPU jobs run on AMD {gpu.upper()} (ROCm arch {arch}, capability {arch})."
+        in agents
+    )
     assert agents.endswith(skills.agents_section(names))
     for name in names:
         skill = root / ".skills" / name
@@ -201,7 +220,7 @@ def test_shared_store_and_explicit_skill_selection(stage_cells, tmp_path):
     assert env["JUDGE_TOKEN"].startswith("c") and len(env["JUDGE_TOKEN"]) == 13
     assert (root / ".judge/cells" / env["JUDGE_TOKEN"]).is_symlink()
     assert env["SKILLS"] == "kernel-profiling"
-    assert not (root / ".skills/sm100-hardware").exists()
+    assert not (root / ".skills/cdna4-isa").exists()
     report = root / ".skills/kernel-profiling/scripts/analyze_reports.py"
     assert report.is_file()
 
@@ -556,7 +575,7 @@ def test_stage_cells_supports_kcoral_and_slurm_backends(stage_cells, tmp_path):
                 "--skills",
                 "",
                 "--gpu",
-                "b200",
+                "mi350x",
             ]
         )
         == 0
@@ -595,7 +614,7 @@ def test_stage_cells_supports_kcoral_and_slurm_backends(stage_cells, tmp_path):
                 "--skills",
                 "",
                 "--gpu",
-                "gb300",
+                "mi325x",
             ]
         )
         == 0
@@ -605,24 +624,18 @@ def test_stage_cells_supports_kcoral_and_slurm_backends(stage_cells, tmp_path):
     assert sl_env["BACKEND"] == "slurm"
     assert sl_env["GPU"] == ""
     assert sl_env["SLURM_CONFIG"] == str(slurm_cfg.resolve())
-    # Neither remote backend can lock SM clocks, so their workspaces do not offer it.
+    # No backend can lock clocks, so the workspaces do not offer it.
     for cell in (kc_cell, sl_cell):
         agents_md = (cell / "repo/AGENTS.md").read_text()
-        assert "[--lock-clock MHZ]" not in agents_md
-        assert "This backend cannot lock SM clocks" in agents_md
+        assert "--lock-clock" not in agents_md
+        assert "GPU clocks cannot be locked" in agents_md
         assert not subprocess.check_output(
             ["git", "-C", str(cell / "repo"), "status", "--porcelain"], text=True
         )
-    # --gpu names the GPU in AGENTS.md; a remote GB300's aarch64 hosts are named too.
+    # --gpu names the GPU of the remote worker in AGENTS.md.
     for cell, stated in (
-        (
-            sl_cell,
-            (
-                "NVIDIA GB300 (compute capability 10.3; build for sm_103a). Their hosts are aarch64: build programs that"
-                " run there inside the job, not in this container"
-            ),
-        ),
-        (kc_cell, "NVIDIA B200 (compute capability 10.0; build for sm_100a)"),
+        (sl_cell, "AMD MI325X (ROCm arch gfx942, capability gfx942)"),
+        (kc_cell, "AMD MI350X (ROCm arch gfx950, capability gfx950)"),
     ):
         assert f"GPU jobs run on {stated}." in (cell / "repo/AGENTS.md").read_text()
     with pytest.raises(SystemExit):

@@ -156,19 +156,23 @@ def test_docker_client_as_first_process_sends_its_whole_environment(
 
 _WORKER = """
 import sys
+from pathlib import Path
 from kda import gpu_locks, gpu_run
+from kda.harness import amd_gpu
+amd_gpu.KFD, amd_gpu.DRI = Path({kfd!r}), Path({dri!r})
 gpu_locks.foreign_pids = lambda *_args: []
 raise SystemExit(gpu_run.main(["--worker", *sys.argv[1:]]))
 """
 
 
 @pytest.fixture
-def native_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def native_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, amd_host) -> Path:
     """A repository on a host with one free GPU that no job really uses."""
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     worker = tmp_path / "worker.py"
-    worker.write_text(_WORKER)
+    amd_host.add_card()
+    worker.write_text(_WORKER.format(kfd=str(amd_host.kfd), dri=str(amd_host.dri)))
     monkeypatch.setattr(gpu_run, "WORKER", (sys.executable, str(worker)))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setenv("TMPDIR", str(tmp_path))  # the worker's GPU locks

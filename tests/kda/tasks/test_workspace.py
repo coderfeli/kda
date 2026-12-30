@@ -414,7 +414,7 @@ def test_agents_md_has_a_skills_section_only_when_the_cell_mounts_skills(
     Task.load(name).setup(tmp_path / "none")
     assert (tmp_path / "none/repo/AGENTS.md").read_text() == template
 
-    selected = default_skills("gb300")
+    selected = default_skills("mi355x")
     Task.load(name, language="cuda").setup(tmp_path / "cuda", selected)
     repo = tmp_path / "cuda/repo"
     agents = (repo / "AGENTS.md").read_text()

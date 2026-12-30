@@ -12,7 +12,6 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -24,14 +23,13 @@ from kda.backends.executor import (
     GpuExecutor,
 )
 from kda.backends.native import EnvironmentDriftError, NativeExecutor
-from kda.judge import gpu_lease
-
 
 
 @pytest.fixture(autouse=True)
 def _no_real_clock_readback(monkeypatch):
-    """The lock path reads the applied clock back with nvidia-smi: never from the test host's GPU."""
+    """The lock path reads the applied clock back from sysfs: never from the test host's GPU."""
     monkeypatch.setattr(gpu_clocks, "applied_sm_clock", lambda _gpu: None)
+
 
 def _patch_no_foreign(monkeypatch):
     for name in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "SLURM_JOB_ID"):
@@ -448,8 +446,12 @@ def _visible_to_job(executor: NativeExecutor, work_dir: Path) -> str:
     return "".join(chunks).strip()
 
 
-def test_default_pool_follows_cuda_visible_devices(tmp_path: Path, monkeypatch):
+def test_default_pool_follows_cuda_visible_devices(
+    tmp_path: Path, monkeypatch, amd_host
+):
     _patch_no_foreign(monkeypatch)
+    for _ in range(8):
+        amd_host.add_card()
     locks = tmp_path / "locks"
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -465,36 +467,17 @@ def test_default_pool_follows_cuda_visible_devices(tmp_path: Path, monkeypatch):
     assert NativeExecutor(gpu_indices=(1, 2), lock_dir=locks).capacity == 2
 
 
-def test_default_pool_follows_a_slurm_allocation(tmp_path: Path, monkeypatch):
+def test_default_pool_locks_the_hosts_card_and_names_it_as_hip_does(
+    tmp_path: Path, monkeypatch, amd_host
+):
+    """In a container holding cards 3 and 7 of the host, HIP numbers them 0 and 1."""
     _patch_no_foreign(monkeypatch)
-    cards = {"GPU-first": 3, "GPU-second": 7}
-    uuids = {index: uuid for uuid, index in cards.items()}
-    monkeypatch.setitem(
-        sys.modules,
-        "pynvml",
-        SimpleNamespace(
-            nvmlInit=lambda: None,
-            nvmlShutdown=lambda: None,
-            nvmlDeviceGetHandleByUUID=cards.__getitem__,
-            nvmlDeviceGetHandleByIndex=lambda index: index,
-            nvmlDeviceGetIndex=lambda handle: handle,
-            nvmlDeviceGetUUID=uuids.__getitem__,
-        ),
-    )
-    asked: list[str] = []
-
-    def _probe(command, **_kwargs):
-        asked.append(command[0])
-        return SimpleNamespace(stdout='["second", "first"]')
-
-    monkeypatch.setenv("SLURM_JOB_ID", "123")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    with monkeypatch.context() as patch:
-        patch.setattr(gpu_lease.subprocess, "run", _probe)
-        executor = NativeExecutor(sys.executable, lock_dir=tmp_path / "locks")
-    assert asked == [sys.executable]
+    for index in range(8):
+        amd_host.add_card(opens=index in (3, 7))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    executor = NativeExecutor(sys.executable, lock_dir=tmp_path / "locks")
     assert executor.capacity == 2
-    assert _visible_to_job(executor, tmp_path) == "GPU-second"
+    assert _visible_to_job(executor, tmp_path) == "1"
     assert (tmp_path / "locks" / "gpu-7.lock").exists()
 
 

@@ -299,7 +299,7 @@ def export_huggingface(
                 f"license: {json.dumps(config.license)}\n"
                 "tags: [rocm, flydsl]\n---\n\n"
                 f"# {config.name}\n\n"
-                f"CuTe-DSL kernel for `{request['kernel']}`.\n\n"
+                f"GPU kernel for `{request['kernel']}`.\n\n"
                 "Exposes the submission's `run` function.\n"
             )
         )
