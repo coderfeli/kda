@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import subprocess
 import sys
 import time
 from collections import deque

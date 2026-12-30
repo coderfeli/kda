@@ -30,7 +30,6 @@ import torch.multiprocessing as torch_multiprocessing
 from kda.harness import fence
 from kda.harness.graph_rebind import rebind
 
-_TIMER_ESTIMATION_CALLS = 6
 # As bench_common._keep_card_busy: a few warmup calls of a launch-bound kernel
 # do not take the card out of its idle state, so every timing first keeps it
 # busy with the timed call for at least this long.
@@ -252,7 +251,7 @@ class _TrustedTimer:
         from . import rocm_timer
 
         rocm_timer.require_rocm_timer()
-        self._bench = rocm_timer.bench_gpu_time
+        self._timer = rocm_timer.GpuTimer(device)
         self._sync = torch.cuda.synchronize
         # Captured with its settings before candidate import, like the timer itself.
         self._keep_card_busy = keep_card_busy
@@ -263,36 +262,25 @@ class _TrustedTimer:
         self._isfinite = math.isfinite
         self._device = device
 
-    def reset_persisting_l2(self) -> None:
-        return None
+    def _checked(self, value) -> float:
+        value = self._float(value)
+        if not self._isfinite(value) or value <= 0:
+            raise RuntimeError(f"ROCm timer returned an invalid timing: {value!r}")
+        return value
 
-    def measure(
-        self,
-        invoke,
-        *,
-        warmup: int,
-        iters: int,
-        use_cuda_graph: bool = False,
-        keep_busy: bool = False,
-    ):
-        # Only scoring replays may run extra calls: a per-call timing batch counts them.
+    def span(self, call):
+        """One call's GPU milliseconds, and what it returned."""
+        elapsed, result = self._timer.span(call)
+        return self._checked(elapsed), result
+
+    def measure(self, invoke, *, warmup: int, iters: int, keep_busy: bool = False):
         if keep_busy:
             self._keep_card_busy(
                 invoke, self._sync, self._warmup_min_s, self._clock, self._sleep
             )
-        values = self._bench(
-            fn=invoke,
-            dry_run_iters=warmup,
-            repeat_iters=iters,
-            input_args=(),
-            cold_l2_cache=True,
-            use_cuda_graph=use_cuda_graph,
-        )
+        values = self._timer.measure(invoke, warmup=warmup, iters=iters)
         self._sync(self._device)
-        times = [self._float(value) for value in values]
-        if not times or any(not self._isfinite(value) or value <= 0 for value in times):
-            raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
-        return times
+        return [self._checked(value) for value in values]
 
     def synchronize(self) -> None:
         self._sync(self._device)
@@ -413,7 +401,7 @@ def _worker_main(
     receive = connection.recv
     send_response = partial(_send_response, connection.send_bytes)
     timer_measure = None
-    timer_reset_persisting_l2 = None
+    timer_span = None
     timer_synchronize = None
     write_outputs = _write_outputs
     materialize_outputs = _materialized_outputs
@@ -427,7 +415,7 @@ def _worker_main(
             torch.cuda.set_device(device)
             timer = _TrustedTimer(device)
             timer_measure = timer.measure
-            timer_reset_persisting_l2 = timer.reset_persisting_l2
+            timer_span = timer.span
             timer_synchronize = timer.synchronize
         send_response(0, status="ready")
     except BaseException as exc:  # noqa: BLE001 - candidate may raise SystemExit.
@@ -541,8 +529,7 @@ def _worker_main(
                     batch_seen_output_ptrs=seen_output_ptrs,
                 ):
                     nonlocal call_index
-                    timer_reset_persisting_l2()
-                    timed_index = call_index - _TIMER_ESTIMATION_CALLS - batch_warmup
+                    timed_index = call_index - batch_warmup
                     if not 0 <= timed_index < batch_iters:
                         timed_index = None
                     send_response(
@@ -559,8 +546,12 @@ def _worker_main(
                         raise RuntimeError("timed input response mismatch")
                     call_args = supplied["args"]
                     call_started_ns = monotonic_ns()
+                    # The timed span opens once the inputs are here: waiting for the
+                    # conductor to make them is not the candidate's time.
                     with no_grad():
-                        result = candidate_run(*call_args)
+                        elapsed_ms, result = timer_span(
+                            lambda: candidate_run(*call_args)
+                        )
                     timer_synchronize()
                     call_wall_ms = (monotonic_ns() - call_started_ns) / 1_000_000.0
                     _, outputs = materialize_outputs(result, device)
@@ -582,15 +573,13 @@ def _worker_main(
                     )
                     if timed_index is not None:
                         batch_results.append(result)
+                        times.append(elapsed_ms)
                     call_index += 1
-                    return result
 
-                times = timer_measure(
-                    invoke_batch,
-                    warmup=warmup,
-                    iters=iters,
-                )
-                expected_calls = _TIMER_ESTIMATION_CALLS + warmup + iters
+                times = []
+                for _ in range(warmup + iters):
+                    invoke_batch()
+                expected_calls = warmup + iters
                 if call_index != expected_calls or len(times) != iters:
                     raise RuntimeError(
                         "unexpected timer call sequence: "
@@ -896,9 +885,7 @@ class CandidateWorker:
             status = response.get("status")
             if status == "need_input":
                 call_index = response.get("call_index")
-                expected_timed_index = (
-                    next_call_index - _TIMER_ESTIMATION_CALLS - warmup
-                )
+                expected_timed_index = next_call_index - warmup
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
                 if (
@@ -930,9 +917,7 @@ class CandidateWorker:
             if status == "iteration_complete":
                 self._assert_no_child_processes()
                 timed_index = response.get("timed_index")
-                expected_timed_index = (
-                    next_call_index - _TIMER_ESTIMATION_CALLS - warmup
-                )
+                expected_timed_index = next_call_index - warmup
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
                 if (
@@ -977,7 +962,7 @@ class CandidateWorker:
                 raise CandidateWorkerError("candidate worker returned invalid timings")
             if (
                 awaiting_iteration
-                or next_call_index != _TIMER_ESTIMATION_CALLS + warmup + iters
+                or next_call_index != warmup + iters
                 or call_count != next_call_index
             ):
                 raise CandidateWorkerError("candidate timing call sequence is invalid")

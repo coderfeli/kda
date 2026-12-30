@@ -1,29 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU-side kernel timing for ROCm, replacing the upstream NVIDIA CUPTI timer.
 
-Each timed call is bracketed by a pair of torch.cuda.Event timestamps, which are
-recorded on the GPU clock (not host wall clock), after an L2 flush through a
-large buffer write so cold-cache numbers stay comparable. The keyword arguments
-match FlashInfer's ``bench_gpu_time_with_cupti`` so call sites only swap the
-timer.
+"""GPU-side kernel timing for ROCm, in place of the upstream CUPTI timer.
+
+A timed call sits between two HIP events, whose timestamps the GPU's command processor
+takes. The events alone would also count the host's time to launch the call: an idle queue
+runs the first event at once and then waits for the kernel. So a flush of the caches, long
+enough to cover a launch, is queued first, and the host queues both events and the call
+behind it. The first event then fires as the flush ends, with the kernel already waiting.
 """
 
 from __future__ import annotations
 
-import importlib.metadata
 import torch
 
-TIMER_NAME = "rocm-event"
-_FLUSH_BYTES = 256 * 1024 * 1024
-_flush_buffers: dict = {}
-
-
-def toolkit_version() -> str:
-    try:
-        return importlib.metadata.version("torch")
-    except importlib.metadata.PackageNotFoundError:
-        return "missing"
+# Larger than the last-level cache, so every timed call starts cold.
+_FLUSH_BYTES = 1 << 30
 
 
 def timer_version() -> str:
@@ -31,7 +23,11 @@ def timer_version() -> str:
 
 
 def require_rocm_timer() -> str:
-    """Fail on a non-ROCm torch build: the timer must be GPU-side and ROCm-native."""
+    """The HIP version of this PyTorch build.
+
+    Raises:
+      RuntimeError: it is not a ROCm build. No other timer stands in.
+    """
     hip = getattr(torch.version, "hip", None)
     if not hip:
         raise RuntimeError(
@@ -41,48 +37,43 @@ def require_rocm_timer() -> str:
     return str(hip)
 
 
-def _flush_l2(device_index: int) -> None:
-    buf = _flush_buffers.get(device_index)
-    if buf is None:
-        buf = torch.empty(_FLUSH_BYTES, dtype=torch.int8, device=f"cuda:{device_index}")
-        _flush_buffers[device_index] = buf
-    buf.zero_()
+class GpuTimer:
+    """Times calls on one card.
 
+    Every PyTorch entry point is bound here, so that a timer made before a candidate is
+    imported does not look any of them up in a module the candidate can change.
+    """
 
-def bench_gpu_time(
-    fn,
-    *,
-    dry_run_iters: int = 0,
-    repeat_iters: int = 1,
-    input_args=(),
-    cold_l2_cache: bool = True,
-    use_cuda_graph: bool = False,
-):
-    """Return ``repeat_iters`` per-call GPU times in milliseconds."""
-    args = tuple(input_args)
-    call = (lambda: fn(*args)) if args else (lambda: fn())
-    for _ in range(max(0, int(dry_run_iters))):
-        call()
-    torch.cuda.synchronize()
-    graph = None
-    if use_cuda_graph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._event = torch.cuda.Event
+        self._record = torch.cuda.Event.record
+        self._elapsed = torch.cuda.Event.elapsed_time
+        self._finish = torch.cuda.Event.synchronize
+        self._sync = torch.cuda.synchronize
+        self._zero = torch.Tensor.zero_
+        self._empty = torch.empty
+        self._int8 = torch.int8
+        self._flushed = None
+
+    def span(self, call):
+        """Run ``call()`` between two events: ``(milliseconds, what it returned)``."""
+        if self._flushed is None:
+            self._flushed = self._empty(
+                _FLUSH_BYTES, dtype=self._int8, device=self._device
+            )
+        start = self._event(enable_timing=True)
+        end = self._event(enable_timing=True)
+        self._zero(self._flushed)
+        self._record(start)
+        result = call()
+        self._record(end)
+        self._finish(end)
+        return float(self._elapsed(start, end)), result
+
+    def measure(self, call, *, warmup: int, iters: int) -> list[float]:
+        """The GPU milliseconds of each of ``iters`` calls, after ``warmup`` untimed ones."""
+        for _ in range(warmup):
             call()
-        torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    index = torch.cuda.current_device()
-    times = []
-    for _ in range(int(repeat_iters)):
-        if cold_l2_cache:
-            _flush_l2(index)
-        start.record()
-        if graph is not None:
-            graph.replay()
-        else:
-            call()
-        end.record()
-        end.synchronize()
-        times.append(float(start.elapsed_time(end)))
-    return times
+        self._sync(self._device)
+        return [self.span(call)[0] for _ in range(iters)]

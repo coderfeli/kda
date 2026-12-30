@@ -31,6 +31,7 @@ from . import amd_gpu
 
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind
+from .rocm_timer import GpuTimer, require_rocm_timer, timer_version
 from .verify import (
     DEFAULT_MAX_REL_L2 as _MAX_REL_L2,
 )
@@ -359,13 +360,6 @@ def _hipcc_version() -> str:
     return " ".join(result.stdout.split())
 
 
-def _require_rocm_timer() -> str:
-    """Fail before the timer can fall back to a host-side or non-ROCm timer."""
-    from .rocm_timer import require_rocm_timer
-
-    return require_rocm_timer()
-
-
 def _physical_device_token(device: torch.device) -> str:
     index = device.index
     if index is None:
@@ -432,7 +426,7 @@ def capture_environment(device: torch.device) -> dict:
         "platform": platform.platform(),
         "libc": list(platform.libc_ver()),
         "python_packages_sha256": _python_packages_sha256(),
-        "rocm_timer": _rocm_timer_version(),
+        "rocm_timer": timer_version(),
         "runtime_environment": {
             name: os.environ.get(name, "")
             for name in (
@@ -688,11 +682,6 @@ def _graph_replay_reference_args(capture_args, rebind_args, refresh=()):
     )
 
 
-def _reset_persisting_l2_cache() -> None:
-    """ROCm has no persisting L2 window to reset; kept for the shared timing API."""
-    return None
-
-
 # A count of warmup calls is a few microseconds for a launch-bound kernel, too
 # short to leave the idle state: on an idle B300 the first launches ran 2-6x
 # slower for up to ~25 ms with the SM clock unchanged. Every timing therefore
@@ -728,23 +717,23 @@ def time_fn(
     aggregate=statistics.median,
     keep_busy=True,
 ):
-    from .rocm_timer import bench_gpu_time
-
-    _require_rocm_timer()
+    require_rocm_timer()
     torch.cuda.set_device(device)
+
+    def invoke():
+        return fn(*args)
+
+    if use_cuda_graph:
+        for _ in range(3):  # compile and allocate before the capture
+            invoke()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            invoke()
+        invoke = graph.replay
     if keep_busy:
-        _keep_card_busy(lambda: fn(*args))
-    times = [
-        float(value)
-        for value in bench_gpu_time(
-            fn=fn,
-            dry_run_iters=warmup,
-            repeat_iters=iters,
-            input_args=tuple(args),
-            cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
-            use_cuda_graph=use_cuda_graph,
-        )
-    ]
+        _keep_card_busy(invoke)
+    times = GpuTimer(device).measure(invoke, warmup=warmup, iters=iters)
     if not times or any(not math.isfinite(value) or value <= 0 for value in times):
         raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
     return aggregate(times), TIMER_PROTOCOL["timer"]

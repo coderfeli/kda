@@ -55,7 +55,7 @@ from .executor import (
     resolve_exec_command,
     resolve_working_dir,
 )
-from .local import LocalGpuExecutor, device_ids
+from .local import QUERY_TIMEOUT_S, LocalGpuExecutor, device_ids
 
 _KILL_TIMEOUT_S = 30.0
 _SUPERVISOR = Path(__file__).with_name("native_supervisor.py")
