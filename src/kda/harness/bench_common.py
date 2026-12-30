@@ -27,6 +27,8 @@ from pathlib import Path
 
 import torch
 
+from kda import amd_gpu
+
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind
 from .verify import (
@@ -71,7 +73,7 @@ def _deny_process_inspection() -> None:
 
 
 TIMER_PROTOCOL = {
-    "required_cupti_major": 13,
+    "timer": "rocm-event",
     "cold_l2_cache": True,
 }
 
@@ -92,38 +94,22 @@ def choose_device(device_setting: str) -> torch.device:
         torch.cuda.set_device(device)
         return device
 
-    rows = (
-        subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,uuid,memory.used,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-        )
-        .strip()
-        .splitlines()
-    )
-    candidates = []
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     # CUDA_VISIBLE_DEVICES names cards by index or by UUID.
     visible_ids = None
     if visible:
         visible_ids = [token.strip() for token in visible.split(",") if token.strip()]
-    for row in rows:
-        idx_s, uuid, mem_s, util_s = [part.strip() for part in row.split(",")]
-        if (
-            visible_ids is not None
-            and idx_s not in visible_ids
-            and uuid not in visible_ids
-        ):
-            continue
-        local = (
-            idx_s
-            if visible_ids is None
-            else next(token for token in visible_ids if token in (idx_s, uuid))
-        )
-        candidates.append((int(mem_s), int(util_s), int(idx_s), local))
+    candidates = []
+    for position, card in enumerate(amd_gpu.visible_cards()):
+        names = (str(position), card.uuid)
+        if visible_ids is None:
+            local = str(position)
+        else:
+            local = next((token for token in visible_ids if token in names), None)
+            if local is None:
+                continue
+        used, util = amd_gpu.memory_and_load(card.index)
+        candidates.append((used >> 20, util, position, local))
     mem, util, idx, local = min(candidates)
     local_idx = visible_ids.index(local) if visible_ids is not None else idx
     device = torch.device(f"cuda:{local_idx}")
@@ -360,61 +346,10 @@ def _python_packages_sha256() -> str:
     return _sha256_json(sorted(rows))
 
 
-def _cupti_python_version() -> str:
-    try:
-        return importlib.metadata.version("cupti-python")
-    except importlib.metadata.PackageNotFoundError:
-        return "missing"
-
-
-def _flashinfer_identity() -> dict:
-    """The FlashInfer version, whose CUPTI bench is the timer, and its TRT-LLM BMM cubin
-    manifest (the MoE baseline's), recorded as unavailable where this FlashInfer has none."""
-    try:
-        version = str(importlib.import_module("flashinfer").__version__)
-    except (AttributeError, ImportError) as exc:
-        raise EnvironmentMismatch("cannot attest the FlashInfer version") from exc
-    if not version:
-        raise EnvironmentMismatch("cannot attest the FlashInfer version")
-    try:
-        artifacts = importlib.import_module("flashinfer.artifacts")
-        bmm_path = str(artifacts.ArtifactPath.TRTLLM_GEN_BMM)
-        bmm_checksum = str(artifacts.CheckSumHash.TRTLLM_GEN_BMM)
-    except (AttributeError, ImportError):
-        bmm_path = bmm_checksum = "unavailable"
-    return {
-        "python_version": version,
-        "trtllm_gen_bmm_path": bmm_path or "unavailable",
-        "trtllm_gen_bmm_manifest_sha256": bmm_checksum or "unavailable",
-    }
-
-
-def _require_cupti() -> str:
-    """Fail before FlashInfer can take its internal CUDA-event fallback."""
-    try:
-        importlib.import_module("cupti.cupti")
-    except (ImportError, OSError) as exc:
-        raise RuntimeError(
-            "CUPTI Python bindings are unavailable; timer fallback is forbidden"
-        ) from exc
-    version = _cupti_python_version()
-    try:
-        major = int(version.split(".", 1)[0])
-    except ValueError as exc:
-        raise RuntimeError(f"invalid cupti-python version {version!r}") from exc
-    required = TIMER_PROTOCOL["required_cupti_major"]
-    if major < required:
-        raise RuntimeError(
-            f"cupti-python {version} is too old; CUPTI {required}+ is required and "
-            "timer fallback is forbidden"
-        )
-    return version
-
-
-def _nvcc_version() -> str:
+def _hipcc_version() -> str:
     try:
         result = subprocess.run(
-            ["nvcc", "--version"],
+            ["hipcc", "--version"],
             check=True,
             capture_output=True,
             text=True,
@@ -424,8 +359,11 @@ def _nvcc_version() -> str:
     return " ".join(result.stdout.split())
 
 
-def _decode_nvml(value) -> str:
-    return value.decode() if isinstance(value, bytes) else str(value)
+def _require_rocm_timer() -> str:
+    """Fail before the timer can fall back to a host-side or non-ROCm timer."""
+    from .rocm_timer import require_rocm_timer
+
+    return require_rocm_timer()
 
 
 def _physical_device_token(device: torch.device) -> str:
@@ -443,94 +381,38 @@ def _physical_device_token(device: torch.device) -> str:
     return tokens[index]
 
 
-def _nvml_device_environment(device: torch.device) -> dict:
+def _device_environment(device: torch.device) -> dict:
     """Capture device identity, configuration, and runtime state for audit."""
+    token = _physical_device_token(device)
     try:
-        import pynvml
-    except Exception as exc:
+        cards = amd_gpu.visible_cards()
+        card = next(
+            one
+            for position, one in enumerate(cards)
+            if token in (str(position), one.uuid)
+        )
+    except (amd_gpu.AmdGpuError, StopIteration) as exc:
         raise EnvironmentMismatch(
-            "pynvml is required to identify the physical GPU"
+            f"the KFD driver does not name the physical GPU {token!r}"
         ) from exc
 
-    pynvml.nvmlInit()
-    try:
-        token = _physical_device_token(device)
-        if token.startswith(("GPU-", "MIG-")):
-            handle = pynvml.nvmlDeviceGetHandleByUUID(token)
-        elif token.isdigit():
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(token))
-        else:
-            raise EnvironmentMismatch(
-                f"unsupported CUDA_VISIBLE_DEVICES token {token!r}"
-            )
+    def known(value):
+        return "not_supported" if value is None else value
 
-        def optional(call, *args):
-            try:
-                return call(handle, *args)
-            except pynvml.NVMLError_NotSupported:
-                # The device lacks the feature (GeForce has no ECC or MIG).
-                return "not_supported"
-            except pynvml.NVMLError:
-                return "unavailable"
-
-        pci = optional(pynvml.nvmlDeviceGetPciInfo)
-        ecc = optional(pynvml.nvmlDeviceGetEccMode)
-        mig = optional(pynvml.nvmlDeviceGetMigMode)
-        gpu_uuid = _decode_nvml(pynvml.nvmlDeviceGetUUID(handle))
-        if not gpu_uuid.startswith(("GPU-", "MIG-")):
-            raise EnvironmentMismatch(f"NVML returned invalid GPU UUID {gpu_uuid!r}")
-        return {
-            "gpu_uuid": gpu_uuid,
-            "nvml_gpu_name": _decode_nvml(pynvml.nvmlDeviceGetName(handle)),
-            "pci_bus_id": pci if isinstance(pci, str) else _decode_nvml(pci.busId),
-            "driver_version": _decode_nvml(pynvml.nvmlSystemGetDriverVersion()),
-            "power_limit_mw": optional(pynvml.nvmlDeviceGetPowerManagementLimit),
-            "max_sm_clock_mhz": optional(
-                pynvml.nvmlDeviceGetMaxClockInfo, pynvml.NVML_CLOCK_SM
-            ),
-            "max_memory_clock_mhz": optional(
-                pynvml.nvmlDeviceGetMaxClockInfo, pynvml.NVML_CLOCK_MEM
-            ),
-            "current_sm_clock_mhz": optional(
-                pynvml.nvmlDeviceGetClockInfo, pynvml.NVML_CLOCK_SM
-            ),
-            "current_memory_clock_mhz": optional(
-                pynvml.nvmlDeviceGetClockInfo, pynvml.NVML_CLOCK_MEM
-            ),
-            "performance_state": optional(pynvml.nvmlDeviceGetPerformanceState),
-            "compute_mode": optional(pynvml.nvmlDeviceGetComputeMode),
-            "ecc_mode_current_pending": list(ecc)
-            if isinstance(ecc, (list, tuple))
-            else ecc,
-            "mig_mode_current_pending": list(mig)
-            if isinstance(mig, (list, tuple))
-            else mig,
-        }
-    finally:
-        pynvml.nvmlShutdown()
-
-
-def _cute_dsl_version() -> str:
-    """The pinned CuTe-DSL (``nvidia-cutlass-dsl``) version.
-
-    Recorded in the benchmark environment: a CuTe-DSL kernel's codegen — and thus
-    its latency — can change across CuTe-DSL releases (e.g. the 4.5 -> 4.6 bump
-    that changes some ``cute.arch`` spellings). Returns ``"unknown"``
-    off the pinned environment.
-    """
-    import importlib.metadata as _md
-
-    for dist in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl"):
-        try:
-            return _md.version(dist)
-        except Exception:  # noqa: BLE001, S110 - try the next distribution alias.
-            pass
-    try:
-        import cutlass
-
-        return str(getattr(cutlass, "__version__", "unknown"))
-    except Exception:  # noqa: BLE001 - version capture is best effort off-image.
-        return "unknown"
+    sclk, max_sclk = amd_gpu.clocks_mhz(card.index, "sclk")
+    mclk, max_mclk = amd_gpu.clocks_mhz(card.index, "mclk")
+    return {
+        "gpu_uuid": card.uuid,
+        "product_name": amd_gpu.product_name(card.index),
+        "gfx_arch": card.arch,
+        "pci_bus_id": card.pci_bus_id,
+        "driver_version": amd_gpu.driver_version(),
+        "power_limit_mw": known(amd_gpu.power_cap_mw(card.index)),
+        "max_sm_clock_mhz": known(max_sclk),
+        "max_memory_clock_mhz": known(max_mclk),
+        "current_sm_clock_mhz": known(sclk),
+        "current_memory_clock_mhz": known(mclk),
+    }
 
 
 def capture_environment(device: torch.device) -> dict:
@@ -542,41 +424,37 @@ def capture_environment(device: torch.device) -> dict:
         "total_memory_bytes": props.total_memory,
         "multiprocessor_count": props.multi_processor_count,
         "l2_cache_size_bytes": getattr(props, "L2_cache_size", "unavailable"),
-        "nvcc_version": _nvcc_version(),
-        "cute_dsl_version": _cute_dsl_version(),
-        "torch_cuda_version": str(torch.version.cuda or ""),
+        "hipcc_version": _hipcc_version(),
+        "torch_hip_version": str(torch.version.hip or ""),
         "torch_version": str(torch.__version__),
         "python_version": sys.version,
         "python_implementation": platform.python_implementation(),
         "platform": platform.platform(),
         "libc": list(platform.libc_ver()),
         "python_packages_sha256": _python_packages_sha256(),
-        "flashinfer_tree_sha256": _module_tree_sha256("flashinfer"),
-        "flashinfer_identity": _flashinfer_identity(),
-        "cupti_python_version": _cupti_python_version(),
+        "rocm_timer": _rocm_timer_version(),
         "runtime_environment": {
             name: os.environ.get(name, "")
             for name in (
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
                 "CUDA_VISIBLE_DEVICES",
-                "NVIDIA_VISIBLE_DEVICES",
                 "CUDA_MODULE_LOADING",
                 "CUDA_LAUNCH_BLOCKING",
                 "CUDA_CACHE_DISABLE",
                 "CUBLAS_WORKSPACE_CONFIG",
-                "NVIDIA_TF32_OVERRIDE",
                 "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
                 "CUDA_DEVICE_MAX_CONNECTIONS",
                 "PYTORCH_CUDA_ALLOC_CONF",
             )
         },
     }
-    env.update(_nvml_device_environment(device))
-    # Recorded, not required: only a task built on CuTe-DSL needs it, like the BMM manifest.
+    env.update(_device_environment(device))
     unattested = [
         key
         for key, value in env.items()
         if isinstance(value, str)
-        and key != "cute_dsl_version"
+        and key != "rocm_timer"
         and (
             value in {"missing", "unknown", "unavailable"}
             or value.startswith("unavailable:")
@@ -811,13 +689,8 @@ def _graph_replay_reference_args(capture_args, rebind_args, refresh=()):
 
 
 def _reset_persisting_l2_cache() -> None:
-    try:
-        reset = torch.cuda.cudart().cudaCtxResetPersistingL2Cache
-    except (AttributeError, RuntimeError):
-        return
-    result = reset()
-    if isinstance(result, int) and result != 0:
-        raise RuntimeError(f"cudaCtxResetPersistingL2Cache failed with {result}")
+    """ROCm has no persisting L2 window to reset; kept for the shared timing API."""
+    return None
 
 
 # A count of warmup calls is a few microseconds for a launch-bound kernel, too
@@ -855,45 +728,26 @@ def time_fn(
     aggregate=statistics.median,
     keep_busy=True,
 ):
-    del device  # Kept in the shared timing API; CUPTI selects the active CUDA device.
-    _reset_persisting_l2_cache()
-    _require_cupti()
-    flashinfer_testing = importlib.import_module("flashinfer.testing")
+    from .rocm_timer import bench_gpu_time
+
+    _require_rocm_timer()
+    torch.cuda.set_device(device)
     if keep_busy:
         _keep_card_busy(lambda: fn(*args))
-
-    def reject_fallback(*_args, **_kwargs):
-        raise RuntimeError("FlashInfer attempted a non-CUPTI timer fallback")
-
-    fallback_names = (
-        "bench_gpu_time_with_cuda_event",
-        "bench_gpu_time_with_cudagraph",
-    )
-    fallback_timers = {
-        name: getattr(flashinfer_testing, name)
-        for name in fallback_names
-        if hasattr(flashinfer_testing, name)
-    }
-    try:
-        for name in fallback_timers:
-            setattr(flashinfer_testing, name, reject_fallback)
-        times = [
-            float(value)
-            for value in flashinfer_testing.bench_gpu_time_with_cupti(
-                fn=fn,
-                dry_run_iters=warmup,
-                repeat_iters=iters,
-                input_args=tuple(args),
-                cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
-                use_cuda_graph=use_cuda_graph,
-            )
-        ]
-    finally:
-        for name, timer in fallback_timers.items():
-            setattr(flashinfer_testing, name, timer)
+    times = [
+        float(value)
+        for value in bench_gpu_time(
+            fn=fn,
+            dry_run_iters=warmup,
+            repeat_iters=iters,
+            input_args=tuple(args),
+            cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
+            use_cuda_graph=use_cuda_graph,
+        )
+    ]
     if not times or any(not math.isfinite(value) or value <= 0 for value in times):
-        raise RuntimeError(f"CUPTI returned invalid timings: {times!r}")
-    return aggregate(times), "cupti"
+        raise RuntimeError(f"ROCm timer returned invalid timings: {times!r}")
+    return aggregate(times), TIMER_PROTOCOL["timer"]
 
 
 _BASELINE_DRIFT_TOLERANCE = 0.10
@@ -1380,7 +1234,7 @@ def run_benchmark(
          fails fast on first failure)
       4. Performance timing & replay anti-cheat (closes candidate worker,
          measures live baselines A1 on a candidate-free GPU, respawns worker,
-         runs candidate anti-cache + input rebind + CUPTI timing, then A2)
+         runs candidate anti-cache + input rebind + ROCm event timing, then A2)
 
     Baseline and candidate timing only start once Stages 1-3 all pass, so broken
     submissions pay zero baseline-timing cost.

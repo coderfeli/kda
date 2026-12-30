@@ -5,7 +5,7 @@
 
 A submission must be timed on a physically exclusive card — co-tenancy perturbs
 the latency measurement — so the judge shares the broker's arbitration: it uses
-the same :mod:`kda.gpu_locks` NVML probe (never lease a card a foreign
+the same :mod:`kda.gpu_locks` KFD probe (never lease a card a foreign
 compute process occupies) and the same per-card ``flock`` domain, so a card held
 by an agent cell's ``gpu-run`` and a card held by a judge evaluation are never the
 same physical GPU. The flock also prevents two concurrent judge evaluations on
@@ -15,13 +15,11 @@ this host from grabbing the same card, and fails open on a GPU-less host.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 
+from .. import amd_gpu
 from ..gpu_locks import (
     DEFAULT_LOCK_DIR,
     card_lock_path,
@@ -52,101 +50,36 @@ def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None and not visible.strip():
         return []
-    if os.environ.get("SLURM_JOB_ID"):
-        # Slurm cgroups can renumber CUDA ordinals. Resolve the devices CUDA
-        # actually sees through their UUIDs, then use physical NVML indices for
-        # the shared locks and occupancy probes.
-        import pynvml
-
-        if cuda_python is None:
-            environment = os.environ.get("UV_PROJECT_ENVIRONMENT")
-            cuda_python = (
-                Path(environment) / "bin/python"
-                if environment
-                else Path(sys.executable)
-            )
-        command = [
-            str(cuda_python),
-            "-c",
-            (
-                "import json, torch; print(json.dumps([str(torch.cuda.get_device_properties(i).uuid) "
-                "for i in range(torch.cuda.device_count())]))"
-            ),
-        ]
-        try:
-            probe = subprocess.run(command, capture_output=True, text=True, check=True)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise NoGpuAvailable(
-                f"cannot ask torch in {cuda_python} for the cards of this Slurm job; "
-                f"name them explicitly ({exc})"
-            ) from exc
-        # The probe exits before occupancy is screened, so its CUDA contexts
-        # cannot be mistaken for a foreign workload on the allocated cards.
-        uuids = json.loads(probe.stdout)
-
-        pynvml.nvmlInit()
-        try:
-            return [
-                pynvml.nvmlDeviceGetIndex(
-                    pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
-                )
-                for uuid in uuids
-            ]
-        finally:
-            pynvml.nvmlShutdown()
-    if visible and all(value.strip().isdecimal() for value in visible.split(",")):
-        return [int(x) for x in visible.split(",") if x.strip() != ""]
     try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        try:
-            if visible:
-                # A MIG slice is not an exclusive card, and NVML would answer with
-                # its index within its parent, which names another physical card.
-                return [
-                    pynvml.nvmlDeviceGetIndex(
-                        pynvml.nvmlDeviceGetHandleByUUID(value.strip())
-                    )
-                    for value in visible.split(",")
-                    if not value.strip().startswith("MIG-")
-                ]
-            return list(range(pynvml.nvmlDeviceGetCount()))
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - fail open when NVML is unavailable.
+        cards = amd_gpu.visible_cards()
+    except amd_gpu.AmdGpuError:
         return []
+    if visible is None:
+        return [card.index for card in cards]
+    # An index counts among the cards this process can open; a UUID names one of the host's.
+    tokens = [token.strip() for token in visible.split(",") if token.strip()]
+    return [
+        card.index
+        for token in tokens
+        for position, card in enumerate(cards)
+        if token in (str(position), card.uuid)
+    ]
 
 
 def gpu_uuids(gpus) -> list[str]:
-    """The UUIDs of the cards at these NVML indices."""
-    import pynvml
-
-    pynvml.nvmlInit()
-    try:
-        ids = [
-            pynvml.nvmlDeviceGetUUID(pynvml.nvmlDeviceGetHandleByIndex(gpu))
-            for gpu in gpus
-        ]
-    finally:
-        pynvml.nvmlShutdown()
-    return [value.decode() if isinstance(value, bytes) else value for value in ids]
+    """The UUIDs of the cards at these indices."""
+    return [amd_gpu.card(gpu).uuid for gpu in gpus]
 
 
 def cuda_visible_devices(gpus) -> str:
-    """Use UUIDs inside allocations/containers where CUDA can renumber devices."""
-    container_devices = os.environ.get("NVIDIA_VISIBLE_DEVICES", "")
-    uuid_visible = any(
-        token.strip().startswith(("GPU-", "MIG-"))
-        for token in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    """The cards as HIP must be told about them: their positions among those this process opens."""
+    try:
+        cards = [card.index for card in amd_gpu.visible_cards()]
+    except amd_gpu.AmdGpuError:
+        cards = []
+    return ",".join(
+        str(cards.index(gpu) if gpu in cards else gpu) for gpu in map(int, gpus)
     )
-    if (
-        not os.environ.get("SLURM_JOB_ID")
-        and container_devices in ("", "void", "none")
-        and not uuid_visible
-    ):
-        return ",".join(str(gpu) for gpu in gpus)
-    return ",".join(gpu_uuids(gpus))
 
 
 @contextlib.contextmanager

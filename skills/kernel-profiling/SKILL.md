@@ -1,19 +1,19 @@
 ---
 name: kernel-profiling
 description: >-
-  Designing, timing, profiling and bounding NVIDIA GPU kernels: the design order for compute-bound kernels (the pipeline
+  Designing, timing, profiling and bounding AMD CDNA GPU kernels: the design order for compute-bound kernels (the pipeline
   and its per-iteration cycle budget first, then the longest dependency chain, cut cycle by cycle), timing the way the
   kernel runs, a fixed clock and cycle counts, overlap tests, critical paths by stall injection, microbenchmarks, Nsight
   Compute (collecting, reading reports, warp-specialized kernels, tails, analysis scripts), nsys, SASS, and the
   theoretical limit. Use when designing or writing a compute-bound kernel (a steady-state main loop such as attention or
-  GEMM, warp-specialized or not), timing or comparing kernels, profiling or reading an ncu report, writing a
+  GEMM, warp-specialized or not), timing or comparing kernels, profiling or reading an rocprofv3 report, writing a
   microbenchmark, finding what limits a kernel, or judging whether it is at the hardware limit.
 ---
 
 # Kernel profiling: design the loop, measure, find the critical path, know when to stop
 
-For any NVIDIA GPU. Measured examples are in `cases.md` (case N), code templates in `reference/recipes.md`
-(recipe N), Nsight Compute details in `reference/ncu.md`, report-analysis scripts in `scripts/`. A GPU's measured
+For any AMD CDNA GPU (gfx942/gfx950). Measured examples are in `cases.md` (case N), code templates in `reference/recipes.md`
+(recipe N), rocprof details in `reference/rocprof.md` (TODO: port), report-analysis scripts in `scripts/`. A GPU's measured
 limits are in its hardware skill, where you have one; Blackwell-only items (tensor memory, tcgen05) are marked.
 
 ## Compute-bound kernels: design the loop first
@@ -21,7 +21,7 @@ limits are in its hardware skill, where you have one; Blackwell-only items (tens
 Compute-bound: the math term sets the theoretical limit (§7) and the work is a steady-state loop, often
 warp-specialized, so speed is cycles per iteration. A small memory-, latency- or launch-bound kernel (e.g. a decode-side
 kernel of a few µs) is not: it is won mainly by fusion and PDL, then by sweeping launch shapes (§5), timed in its real
-launch context (graph replay with its neighbors, §1); ncu, replaying it alone at its own clock with flushed caches (§6),
+launch context (graph replay with its neighbors, §1); rocprofv3, replaying it alone at its own clock with flushed caches (§6),
 is of limited use there. For a compute-bound kernel, in this order:
 
 1. **First design the whole pipeline, before code**: stages, warp roles, buffers, what overlaps with what, and a cycle
@@ -58,18 +58,18 @@ is of limited use there. For a compute-bound kernel, in this order:
   time at the clock the kernel really ran at.
 - **Fix the clock** for comparisons and cycle work where the free clock moves under your loads (power cap, heavy
   tensor work, kernels of different power; check it as below), the first way that works (recipe 1):
-  1. **Lock it**: `nvidia-smi -i <gpu> -lgc <MHz>,<MHz>`, directly or through `sudo -n` (admins sometimes allow only
+  1. **Lock it**: `rocm-smi -i <gpu> -lgc <MHz>,<MHz>`, directly or through `sudo -n` (admins sometimes allow only
      that command; `sudo -n -l` shows what you may run), or your job runner's lock option. Reset with `-rgc` when done.
-  2. **No permission: let Nsight Compute hold it**: `ncu --clock-control base --cache-control none --launch-count 1
+  2. **No permission: let rocprof hold it**: `rocprofv3 --clock-control base --cache-control none --launch-count 1
      --metrics gpc__cycles_elapsed.max <prog>` profiles the first kernel in one pass, and the GPU stays at base while
-     that process lives, for every process on it, children included. Check that ncu reports `1 pass`: with its
-     default sections it takes several passes and the clock is not held (case 1). A process ncu instruments cannot
+     that process lives, for every process on it, children included. Check that rocprofv3 reports `1 pass`: with its
+     default sections it takes several passes and the clock is not held (case 1). A process rocprofv3 instruments cannot
      also time with CUPTI: to run a CUPTI-timed benchmark at the held clock, start it from a profiled parent that
      stays alive, with `--target-processes application-only` (recipe 1). Each launch in the profiled process costs
      far more host time than a small kernel runs (case 1): time inside the kernel or behind a blocker kernel.
   3. **Neither**: record cycles and the clock of every run.
 - **Check the clock during every measurement**: in the timed kernel, MHz = 1000 × Δ`clock64` ÷ Δ`%globaltimer` ns, or
-  sample `nvidia-smi --query-gpu=clocks.sm,power.draw,clocks_event_reasons.active -lms 250` in the same job (its clock
+  sample `rocm-smi --showclocks --showpower -lms 250` in the same job (its clock
   reading can run high under a power cap; trust the in-kernel value). A boost lock does not hold against the power
   cap, and under the heaviest loads even a lower lock can drop (cases 1, 6): for fixed-clock work, discard runs whose
   clock fell.
@@ -126,13 +126,13 @@ is of limited use there. For a compute-bound kernel, in this order:
 
 ## 6. Profilers and SASS
 
-- **ncu gives counts, not time**: it replays each profiled kernel alone, flushing the caches (`--cache-control all`)
+- **rocprofv3 gives counts, not time**: it replays each profiled kernel alone, flushing the caches (`--cache-control all`)
   and holding its own clock (`--clock-control boost` by default in 2026.x, `base` in older releases), so durations
   differ from your timer (case 8). `--clock-control none` keeps your clock (under a lock of your own, ncu's default
   replaces it); `--cache-control none` keeps your L2 state for a one-pass collection.
-- **Collect**: build with `-lineinfo`, then `ncu --set full --import-source yes -k regex:NAME -c 1 -o NAME.ncu-rep
+- **Collect**: build with `-lineinfo`, then `rocprofv3 --set full --import-source yes -k regex:NAME -c 1 -o NAME.ncu-rep
   <prog>` (`-k` matches the function name). `--set full` replays each profiled kernel tens of times and slows the
-  whole program: filter, and allow the time. Put ncu inside a launcher (`uv run ncu ... python x.py`), not around it.
+  whole program: filter, and allow the time. Put rocprofv3 inside a launcher (`uv run rocprofv3 ... python x.py`), not around it.
   Smaller collections, launch selection and replay failures: `reference/ncu.md` §1.
 - **Read with `scripts/`**, which need no GPU: derived values and rule results, stalls per source line and per warp
   role, and PM-sampling timelines (plotted; the CLI's pages only export them as raw instances). Usage:

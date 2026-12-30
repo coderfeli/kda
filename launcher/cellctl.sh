@@ -169,6 +169,8 @@ refuse_judge_in_cell() {
 #   claude                   the host's ~/.claude/.credentials.json alone (Claude Code rewrites it
 #                            in place when the rename onto a bind-mounted file fails)
 #   codex                    the host's ~/.codex/auth.json alone
+#   pi                       a copy of ~/.pi/agent/models.json (KDA_PI_HOME names another directory),
+#                            and the ca.pem beside it, if any, as an extra root certificate
 #   agy                      the host's ~/.gemini/antigravity-cli/antigravity-oauth-token alone (agy
 #                            rewrites it in place when it refreshes the token)
 # The mount points are made here, as this user, so the daemon creates nothing in the cell.
@@ -201,6 +203,15 @@ account_mounts() {
       [[ -e "$cell/.gemini/antigravity-cli/antigravity-oauth-token" ]] \
         || install -m 600 /dev/null "$cell/.gemini/antigravity-cli/antigravity-oauth-token"
       printf '%s\n' -v "$HOME/.gemini/antigravity-cli/antigravity-oauth-token:/workspace/.gemini/antigravity-cli/antigravity-oauth-token"
+    elif [[ "$cli" == pi && -f "${KDA_PI_HOME:-$HOME/.pi/agent}/models.json" ]]; then
+      local pi_home="${KDA_PI_HOME:-$HOME/.pi/agent}"
+      install -d -m 700 "$cell/.pi" "$cell/.pi/agent"
+      # A copy: pi writes locks and settings beside it, which stay the cell's own.
+      install -m 600 "$pi_home/models.json" "$cell/.pi/agent/models.json"
+      # The gateway's own certificate, where it is not one the system's roots signed.
+      if [[ -f "$pi_home/ca.pem" ]]; then
+        printf '%s\n' -v "$pi_home/ca.pem:/etc/kda-pi-ca.pem:ro" -e NODE_EXTRA_CA_CERTS=/etc/kda-pi-ca.pem
+      fi
     fi
   done
 }
@@ -290,15 +301,19 @@ with _ledger_lock(ledger):
         with ledger.open("w", newline="") as output:
             csv.writer(output).writerow(LEDGER_COLUMNS)
 PY
-    gpu_uuid="$(nvidia-smi -i "$GPU" --query-gpu=uuid --format=csv,noheader)"
-    [[ "$gpu_uuid" == GPU-* && "$gpu_uuid" != *$'\n'* ]] || { echo "cellctl: cannot resolve GPU $GPU" >&2; return 1; }
+    local gpu_uuid render_node node gid
+    read -r gpu_uuid render_node < <("$PY" -c 'import sys
+from kda import amd_gpu
+card = amd_gpu.card(sys.argv[1])
+print(card.uuid, card.render_node)' "$GPU")
+    [[ "$gpu_uuid" == GPU-* && -n "$render_node" ]] || { echo "cellctl: cannot resolve GPU $GPU" >&2; return 1; }
     mkdir -p "$judge/work" "$cells_root/.judge/per_workload" "$cells_root/.judge/accuracy"
     # The judge shares this container with the agent it judges. launch.py keeps every agent turn out
     # of /opt/kda-source (the judge and the task, with its holdouts) and /judge (all it keeps), and
     # of nothing else mounted here: whatever is the judge's goes under one of those two.
     runtime_args=(
-      -e "CUDA_VISIBLE_DEVICES=$gpu_uuid" -e "NVIDIA_VISIBLE_DEVICES=$gpu_uuid"
       -e PYTHONDONTWRITEBYTECODE=1
+      --device /dev/kfd --device "$render_node"
       -v "/tmp/kda-gpu-locks/gpu-$GPU.lock:/run/kda-gpu.lock"
       -v "$ROOT/src:/opt/kda-source/src:ro"
       -v "$TASK_DIR:/opt/kda-source/task/$TASK_ID:ro"
@@ -309,29 +324,10 @@ PY
       -v "$cells_root/.judge/per_workload:/judge/per_workload"
       -v "$cells_root/.judge/accuracy:/judge/accuracy"
     )
-    if [[ "$as_user" == 0:0 ]]; then
-      runtimes="$(docker info --format '{{json .Runtimes}}')" \
-        || { echo "cellctl: cannot read the Docker daemon's runtimes" >&2; return 1; }
-      if [[ "$runtimes" == *'"nvidia":'* ]]; then
-        runtime_args+=(--runtime nvidia)
-      else
-        # No nvidia runtime: the card goes in through CDI, by UUID when the daemon lists that
-        # name, else by index, which a default nvidia-ctk spec has (an older daemon lists none).
-        cdi_dirs="$(docker info --format '{{json .CDISpecDirs}}' 2>/dev/null)" || true
-        [[ "$cdi_dirs" == *'"'* ]] || {
-          echo "cellctl: the rootless Docker daemon has neither the nvidia runtime nor CDI" >&2
-          return 1
-        }
-        devices="$(docker info --format '{{json .DiscoveredDevices}}' 2>/dev/null)" || true
-        if [[ "$devices" == *"\"nvidia.com/gpu=$gpu_uuid\""* ]]; then
-          runtime_args+=(--device "nvidia.com/gpu=$gpu_uuid")
-        else
-          runtime_args+=(--device "nvidia.com/gpu=$GPU")
-        fi
-      fi
-    else
-      runtime_args+=(--gpus "device=$gpu_uuid")
-    fi
+    for node in /dev/kfd "$render_node"; do
+      gid="$(stat -c %g "$node" 2>/dev/null || echo 0)"
+      [[ "$gid" == 0 ]] || runtime_args+=(--group-add "$gid")
+    done
     if [[ -d "$ROOT/datasets" ]]; then
       runtime_args+=(-v "$ROOT/datasets:/opt/kda-source/datasets:ro")
       # Workspace staging resolves this symlink before recording the dataset path.
@@ -342,14 +338,6 @@ PY
       --gpu "$gpu_uuid" --task "$TASK_ID" --task-dir "/opt/kda-source/task/$TASK_ID"
       --ledger /judge/ledger.csv --per-workload-dir /judge/per_workload
       -- bash /workspace/.boot/agent-entry.sh)
-    if [[ "$as_user" != 0:0 ]]; then
-      # Keep only the profiling capability after dropping to the workspace owner.
-      # This permits NCU without changing the host driver's profiling policy.
-      runtime_args+=(--user 0:0 --cap-add PERFMON)
-      entry=(setpriv --reuid "${as_user%:*}" --regid "${as_user#*:}" --clear-groups
-        --inh-caps +perfmon --ambient-caps +perfmon --bounding-set=-all,+perfmon
-        "${entry[@]}")
-    fi
 }
 
 start_services() {
@@ -412,9 +400,7 @@ case "$cmd" in
     docker run --rm --runtime runc --network none --user "$as_user" \
       -v "$cell/.boot:/workspace/.boot:ro" --entrypoint /bin/bash "$AGENT_IMAGE" \
       /workspace/.boot/agent-entry.sh --check-runtime
-    # The agent container has no GPU (its jobs go through gpu-run): the plain runc runtime adds no card, even
-    # where the daemon's default runtime is nvidia and the image says NVIDIA_VISIBLE_DEVICES=all. Dedicated mode
-    # replaces this with its one card.
+    # The agent container has no GPU: its jobs go through gpu-run. Dedicated mode adds its one card.
     runtime_args=(--runtime runc)
     entry=(bash /workspace/.boot/agent-entry.sh)
     if [[ "$backend" == dedicated ]]; then
@@ -519,12 +505,7 @@ case "$cmd" in
   exec)
     shift 2
     if [[ "$backend" == dedicated ]]; then
-      if [[ "$as_user" == 0:0 ]]; then
-        exec docker exec -w /workspace/repo "$name" "$@"
-      fi
-      exec docker exec --user 0:0 -w /workspace/repo "$name" setpriv \
-        --reuid "${as_user%:*}" --regid "${as_user#*:}" --clear-groups \
-        --inh-caps +perfmon --ambient-caps +perfmon --bounding-set=-all,+perfmon "$@"
+      exec docker exec -w /workspace/repo "$name" "$@"
     fi
     refuse_judge_in_cell
     account_mounts > /dev/null || exit 1  # agent_volumes' process substitution would hide it

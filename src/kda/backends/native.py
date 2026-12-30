@@ -5,7 +5,7 @@
 
 Supports two execution regimes behind one contract:
 - ``lease_gpus=True`` (default): arbitrates physical GPUs on the host using the
-  shared :mod:`kda.gpu_locks` ``flock`` pool + NVML foreign-process screening +
+  shared :mod:`kda.gpu_locks` ``flock`` pool + KFD foreign-process screening +
   optional SM clock locking (:mod:`kda.gpu_clocks`).
 - ``lease_gpus=False``: runs inside ``launcher/dedicated.py`` where PID-1 already
   holds ``/run/kda-gpu.lock`` and exposes a single GPU via ``CUDA_VISIBLE_DEVICES``.
@@ -37,7 +37,7 @@ from typing import Literal
 
 from kda.datasets import datasets_root
 
-from .. import gpu_clocks
+from .. import amd_gpu, gpu_clocks
 from .executor import (
     DATASETS_DIR,
     MAX_JOB_TIMEOUT_S,
@@ -51,11 +51,10 @@ from .executor import (
     ExecutorError,
     LeaseAttempt,
     QueueUpdate,
-    parse_cuda_version,
     resolve_exec_command,
     resolve_working_dir,
 )
-from .local import QUERY_TIMEOUT_S, LocalGpuExecutor, device_ids
+from .local import LocalGpuExecutor, device_ids
 
 _KILL_TIMEOUT_S = 30.0
 _SUPERVISOR = Path(__file__).with_name("native_supervisor.py")
@@ -287,15 +286,7 @@ class NativeExecutor(LocalGpuExecutor):
     def _query_provenance(self, gpu: str) -> ExecProvenance:
         if self._cuda_version is None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                nvcc_out = subprocess.run(
-                    ["nvcc", "--version"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=QUERY_TIMEOUT_S,
-                    env=self._toolchain_env(),
-                ).stdout
-                self._cuda_version = parse_cuda_version(nvcc_out)
+                self._cuda_version = amd_gpu.compiler_version(self._toolchain_env())
         model, driver = self._query_gpu_smi(gpu)
         return ExecProvenance(
             runtime_digest=self.environment_digest,

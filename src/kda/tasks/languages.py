@@ -106,8 +106,48 @@ Write the kernel in `solution/`.
 """,
 )
 
+_FLYDSL = LanguageProfile(
+    name="flydsl",
+    title="FlyDSL",
+    objective="FlyDSL",
+    authoring_scope=(
+        "Write your FlyDSL kernels and\n"
+        "  Python launch code in this repository. The kernels shipped with `flydsl`\n"
+        "  may be read for style, not called."
+    ),
+    language_rule=(
+        "- Implement all GPU computation in your own FlyDSL kernels (`import flydsl.expr\n"
+        "  as fx`, `flydsl.compiler.jit`). `fx.rocdl` intrinsics and inline AMDGPU asm\n"
+        "  inside a FlyDSL kernel are allowed. Other kernel languages such as HIP C++\n"
+        "  or Triton are not. Python may allocate outputs, choose launch\n"
+        "  configurations and dispatch kernels."
+    ),
+)
+
+_HIP = LanguageProfile(
+    name="hip",
+    title="HIP C++",
+    objective="HIP C++",
+    authoring_scope=(
+        "You may use standard\n"
+        "  HIP headers and templates, but all core logic must be written by you\n"
+        "  inside this repository."
+    ),
+    language_rule=(
+        "- The kernel must be developed entirely in HIP C++ compiled with `hipcc`\n"
+        "  for the `gfx` target in `AGENTS.md` (e.g. through\n"
+        "  `torch.utils.cpp_extension`, or a shared library loaded with `ctypes`);\n"
+        "  inline AMDGPU asm and `__builtin_amdgcn_*` are allowed. Library kernels\n"
+        "  (rocBLAS, hipBLASLt, rocPRIM) and other kernel languages are not."
+    ),
+)
+
+# The ROCm languages first; the rest serve the upstream tasks, whose toolchains need CUDA.
 LANGUAGES = MappingProxyType(
-    {lang.name: lang for lang in (_CUTE, _CUDA, _TRITON, _TILELANG, _TIRX)}
+    {
+        lang.name: lang
+        for lang in (_FLYDSL, _HIP, _TRITON, _CUTE, _CUDA, _TILELANG, _TIRX)
+    }
 )
 
 

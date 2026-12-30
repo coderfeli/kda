@@ -30,7 +30,7 @@ class ExportConfig:
     license: str
     license_file: Path
     cuda_capabilities: tuple[str, ...]
-    python_depends: tuple[str, ...] = ("nvidia-cutlass-dsl",)
+    python_depends: tuple[str, ...] = ()
     readme_file: Path | None = None
 
     @property
@@ -213,12 +213,12 @@ def _build(source_dir: Path, kernel_builder: str, unique_id: str) -> None:
         [kernel_builder, "create-pyproject", "--unique-id", unique_id, str(source_dir)],
         check=True,
     )
-    metadata_path = source_dir / "metadata-cuda.json"
+    metadata_path = source_dir / "metadata-rocm.json"
     metadata = json.loads(metadata_path.read_text())
     metadata.get("provenance", {}).pop("kernel", None)
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
     subprocess.run(
-        [sys.executable, "-B", "setup.py", "build_kernel", "--backends=cuda"],
+        [sys.executable, "-B", "setup.py", "build_kernel", "--backends=rocm"],
         cwd=source_dir,
         check=True,
     )
@@ -275,10 +275,10 @@ def export_huggingface(
             f"name = {json.dumps(config.name)}\n"
             f"version = {config.version}\nedition = 5\n"
             f"license = {json.dumps(config.license)}\n"
-            'backends = ["cuda"]\n'
-            f"python-depends = {json.dumps([name for name in config.python_depends if name != 'nvidia-cutlass-dsl'])}\n\n"
-            "[general.cuda]\n"
-            f"python-depends = {json.dumps([name for name in config.python_depends if name == 'nvidia-cutlass-dsl'])}\n\n"
+            'backends = ["rocm"]\n'
+            f"python-depends = {json.dumps([name for name in config.python_depends if name != 'flydsl'])}\n\n"
+            "[general.rocm]\n"
+            f"python-depends = {json.dumps([name for name in config.python_depends if name == 'flydsl'])}\n\n"
             "[general.hub]\n"
             f"repo-id = {json.dumps(config.repo_id)}\n\n"
             "[torch-noarch]\n"
@@ -297,7 +297,7 @@ def export_huggingface(
             else (
                 "---\nlibrary_name: kernels\n"
                 f"license: {json.dumps(config.license)}\n"
-                "tags: [cuda, cute-dsl]\n---\n\n"
+                "tags: [rocm, flydsl]\n---\n\n"
                 f"# {config.name}\n\n"
                 f"CuTe-DSL kernel for `{request['kernel']}`.\n\n"
                 "Exposes the submission's `run` function.\n"

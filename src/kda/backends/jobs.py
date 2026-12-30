@@ -123,9 +123,9 @@ _SECRET_FILENAMES: frozenset[str] = frozenset(
 _SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key")
 # Outputs of earlier runs, which no GPU job reads, and by far the largest files of a cell.
 _OUTPUT_SUFFIXES: tuple[str, ...] = (
-    ".ncu-rep",
-    ".ncu-repz",
-    ".nsys-rep",
+    ".rocpd",
+    ".rocprof.csv",
+    ".rocprof-rep",
     ".pyc",
     ".pyo",
 )
@@ -137,7 +137,6 @@ _DOCKER_CELL_ENTRIES: tuple[tuple[str, bool], ...] = (
     (".tilelang", False),
     (".nv", False),
     (".cupy", False),
-    (".cache/flashinfer", False),
 )
 
 BENCHMARK_CSV_FIELDS: tuple[str, ...] = (

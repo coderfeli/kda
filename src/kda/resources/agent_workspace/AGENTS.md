@@ -2,13 +2,14 @@
 
 ## Environment
 
-Run Python with `uv run --no-sync python ...`. Do not modify the environment.
+Run Python with `python ...`: ROCm PyTorch, FlyDSL and Triton are installed.
+Do not modify the environment. `cuda` in PyTorch names the AMD GPU.
 
 ## GPU jobs
 
 This container has no GPU. Run GPU workloads through `gpu-run`:
 
-- `gpu-run [--gpus N] [--timeout SECONDS] [--lock-clock MHZ] -- <command> [args...]`
+- `gpu-run [--gpus N] [--timeout SECONDS] -- <command> [args...]`
   submits the command and waits for it, like running it here: its first line
   is `[gpu-run] <job_id> submitted`, then come the command's output and one
   line on how it ended; gpu-run exits with the command's exit code. Pass
@@ -32,14 +33,13 @@ This container has no GPU. Run GPU workloads through `gpu-run`:
   outputs were lost).
 - **Workspace isolation**: each job runs on a submit-time snapshot of the
   workspace (without profiler reports: read those here, not in a job), so you
-  can keep editing `solution/` while benchmarks or profilers run. All newly created or modified files (for example `profiles/*.ncu-rep` or
+  can keep editing `solution/` while benchmarks or profilers run. All newly created or modified files (for example `profiles/*.csv` or
   `bench_results/*.jsonl`) are placed in `.runs/jobs/<job_id>/out/` and never
   overwrite your source tree; `benchmark.csv` rows are appended atomically.
 - Default wall-clock limit is 15 minutes (exit code `124`); pass `--timeout 3600`
-  for full benchmarks (up to 4 hours). `--lock-clock MHZ` locks the job's SM
-  clock (exit code `4` if refused); `nvidia-smi -lgc` inside a job is refused.
-- Under Nsight Compute, invoke `ncu` inside `uv run`:
-  `gpu-run -- uv run --no-sync ncu ... python ...`.
+  for full benchmarks (up to 4 hours). GPU clocks cannot be locked on this host.
+- Profile with `gpu-run -- rocprofv3 ... -d profiles -- python ...`, and read
+  the result under `.runs/jobs/<job_id>/out/profiles/`.
 
 ## Benchmark
 

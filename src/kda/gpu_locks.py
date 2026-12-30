@@ -9,7 +9,7 @@ queue. They share a filesystem ``flock`` domain instead: one advisory lock file 
 card in a common directory (:data:`DEFAULT_LOCK_DIR`). A card whose lock is held by
 the other process is treated exactly like a card carrying a foreign compute
 process — skipped, never co-tenanted — so cell timing and judge timing never land
-on the same physical GPU. The NVML foreign-process probe lives here once so both
+on the same physical GPU. The KFD foreign-process probe lives here once so both
 sides screen cards identically.
 """
 
@@ -21,11 +21,13 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
+from kda import amd_gpu
+
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.
 DEFAULT_LOCK_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "kda-gpu-locks"
 
-_nvml_warned = False
+_probe_warned = False
 
 
 def normalize_gpu_indices(
@@ -67,23 +69,16 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
 
     ``container_id`` (when given) drops PIDs whose cgroup names that container, so
     a job never counts itself as interference. Fails open (returns ``[]``) without
-    NVML so GPU-less hosts (tests/CI) still run — with no interference guard.
+    the KFD driver so GPU-less hosts (tests/CI) still run — with no interference guard.
     """
-    global _nvml_warned
+    global _probe_warned
     try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
-            pids = [p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
-        if not _nvml_warned:
-            _nvml_warned = True
+        pids = amd_gpu.compute_pids(gpu_index)
+    except Exception:  # noqa: BLE001 - a CPU-only host has no KFD driver.
+        if not _probe_warned:
+            _probe_warned = True
             sys.stderr.write(
-                "kda: NVML probe unavailable; foreign-process detection disabled\n"
+                "kda: KFD probe unavailable; foreign-process detection disabled\n"
             )
         return []
 

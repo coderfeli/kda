@@ -29,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from kda import amd_gpu
 from kda.backends import ExecutorConfigError, SlurmConfig
 from kda.gpu_locks import parse_gpu_indices
 from kda.skills import (
@@ -46,24 +47,17 @@ ROOT = Path(__file__).resolve().parents[1]
 FLOWS = ROOT / "workflows"
 AGENTS = "-a agent=claude/claude-opus-5-5:max"  # ralph_loop's one role
 FLOW = "ralph_loop_offline"
-LANGUAGE = "cuda"
+LANGUAGE = "flydsl"
 DURATION_S = 12 * 3600
 GRACE_S = 600
 
 
 def host_gpus() -> str:
-    """Every GPU index on this host (the broker and judge lease them), or "0" without nvidia-smi."""
+    """Every GPU index on this host (the broker and judge lease them), or "0" without any."""
     try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return "0"
-    found = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
+        found = [str(card.index) for card in amd_gpu.visible_cards()]
+    except amd_gpu.AmdGpuError:
+        found = []
     return ",".join(found) or "0"
 
 
@@ -90,8 +84,8 @@ def direct_gpu_workspace(cell: Path) -> None:
 This container owns one GPU for the entire experiment, available as `cuda:0`.
 Run Python, benchmarks and profilers directly.
 Use `timeout 3600 bash scripts/bench_kernel.sh solution/kernel.py` for
-a full benchmark, and `uv run --no-sync ncu ... python ...` for profiling.
-Finish GPU commands before submitting. Do not leave background CUDA processes
+a full benchmark, and `rocprofv3 ... -- python ...` for profiling.
+Finish GPU commands before submitting. Do not leave background GPU processes
 running: the native judge pauses the agent process tree while evaluating on
 this same card, and refuses to evaluate while GPU processes remain.
 
@@ -136,47 +130,19 @@ progress, commit and submit to the in-container native judge via
     amend_base(cell)
 
 
-# What repo/AGENTS.md says of --lock-clock, which a remote backend cannot honour, and what it says instead.
-_CLOCK_TEXT = (
-    (" [--lock-clock MHZ]", ""),
-    (
-        (
-            " `--lock-clock MHZ` locks the job's SM\n"
-            "  clock (exit code `4` if refused); `nvidia-smi -lgc` inside a job is refused."
-        ),
-        (
-            " This backend cannot lock SM clocks\n"
-            "  (`--lock-clock` exits 4), and `nvidia-smi -lgc` inside a job is refused."
-        ),
-    ),
-)
-
-
-def drop_clock_locking(cell: Path) -> None:
-    """A backend that cannot lock SM clocks: repo/AGENTS.md says so instead of offering --lock-clock."""
-    instructions = cell / "repo" / "AGENTS.md"
-    text = instructions.read_text()
-    for part, instead in _CLOCK_TEXT:
-        if part not in text:
-            raise SystemExit(f"stage_cells: AGENTS.md no longer says {part.strip()!r}")
-        text = text.replace(part, instead)
-    instructions.write_text(text)
-    amend_base(cell)
-
-
 # A remote backend's Grace Blackwell hosts are aarch64 while the agent container runs here: say where to build.
-_REMOTE_AARCH64 = ("gb200", "gb300")
+_REMOTE_AARCH64: tuple[str, ...] = ()
 
 
 def state_gpu(cell: Path, gpu: str, backend: str = "docker") -> None:
-    """repo/AGENTS.md names the GPU the cell's jobs run on, which a CUDA C++ build targets."""
+    """repo/AGENTS.md names the GPU the cell's jobs run on, which a build targets."""
     instructions = cell / "repo" / "AGENTS.md"
     text = instructions.read_text()
     heading = "## GPU jobs\n\n"
     if heading not in text:
         raise SystemExit("stage_cells: AGENTS.md no longer has a '## GPU jobs' section")
     target = GPU_TARGETS[gpu]
-    where = f"NVIDIA {gpu.upper()} (compute capability {target.capability}; build for {target.arch})"
+    where = f"AMD {gpu.upper()} (ROCm arch {target.arch}, capability {target.capability})"
     if backend in ("kcoral", "slurm") and gpu in _REMOTE_AARCH64:
         where += ". Their hosts are aarch64: build programs that run there inside the job, not in this container"
     text = text.replace(heading, f"{heading}GPU jobs run on {where}.\n\n", 1)
@@ -221,8 +187,6 @@ def stage(
     task.setup(cell, skills)
     if args.backend == "dedicated":
         direct_gpu_workspace(cell)
-    elif args.backend in ("kcoral", "slurm"):
-        drop_clock_locking(cell)
     state_gpu(cell, args.gpu, args.backend)
     prepare_mountpoints(cell / "repo", skills)
 
@@ -314,7 +278,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--language",
         default=LANGUAGE,
-        help="kernel language: cuda, cute, triton, tilelang or tirx (default: %(default)s)",
+        help="kernel language: flydsl, hip or triton on ROCm (default: %(default)s)",
     )
     parser.add_argument(
         "--backend",

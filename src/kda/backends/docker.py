@@ -6,16 +6,13 @@
 Generalizes KDA's exclusive-GPU broker and container runner behind one async
 interface:
 - Strict FIFO multi-GPU scheduling with live :class:`QueueUpdate` notifications.
-- Cross-process ``flock`` arbitration (:mod:`kda.gpu_locks`) + NVML foreign-PID
+- Cross-process ``flock`` arbitration (:mod:`kda.gpu_locks`) + KFD foreign-PID
   screening before lease and every ``foreign_poll_interval`` during execution.
 - Live incremental UTF-8 streaming via ``container.attach`` to ``hooks.on_output``,
   paired with ``hooks.on_attempt_reset`` + clean workspace retry (up to 3 attempts)
   whenever a foreign compute process lands on a leased card.
-- Host SM clock locking and quarantined reset (:mod:`kda.gpu_clocks`).
-- Rootful ``setpriv --inh-caps=+sys_admin`` for agent ``gpu-run`` profiling vs
-  ``--cap-drop ALL --security-opt no-new-privileges`` for authoritative Judge runs.
-- A rootless daemon attaches the cards through its ``nvidia`` runtime or, without one,
-  through CDI.
+- ``--cap-drop ALL --security-opt no-new-privileges`` for agent jobs and Judge runs.
+- A container gets ``/dev/kfd`` and the leased cards' render nodes, and no other card's.
 """
 
 from __future__ import annotations
@@ -25,7 +22,6 @@ import codecs
 import dataclasses
 import functools
 import os
-import re
 import subprocess
 import threading
 import time
@@ -37,7 +33,7 @@ from typing import Literal
 # of kda.backends, as the dedicated cell's judge (launcher/dedicated.py) does.
 try:
     import docker
-    from docker.types import DeviceRequest, Mount
+    from docker.types import Mount
 except ImportError as exc:
     docker = None
     _docker_sdk_error: ImportError | None = exc
@@ -46,7 +42,7 @@ else:
 
 from kda.datasets import datasets_root
 
-from .. import docker_daemon, gpu_clocks, gpu_locks
+from .. import amd_gpu, docker_daemon, gpu_clocks, gpu_locks
 from .executor import (
     DATASETS_DIR,
     DEFAULT_CONTAINER_PYTHON,
@@ -63,30 +59,24 @@ from .executor import (
     ExecutorError,
     LeaseAttempt,
     QueueUpdate,
-    parse_cuda_version,
     resolve_exec_command,
     resolve_working_dir,
 )
-from .local import QUERY_TIMEOUT_S, Lease, LocalGpuExecutor, device_ids, device_uuids
+from .local import QUERY_TIMEOUT_S, Lease, LocalGpuExecutor
 
 _MAX_ATTEMPTS = 3
 
 
-def _cdi_names(gpus: Sequence[str], info: dict) -> list[str]:
-    """The cards' CDI names, as the daemon lists them: by UUID, else as ``device_ids`` names
-    them, by index only where this process numbers the cards as the host does (not in a Slurm
-    job or a container). A daemon too old to list its devices gets the latter, which a
-    default nvidia-ctk spec has."""
-    by_id = [f"nvidia.com/gpu={card}" for card in device_ids(gpus)]
-    listed = {device.get("ID") for device in info.get("DiscoveredDevices") or []}
-    if not listed:
-        return by_id
-    for names in ([f"nvidia.com/gpu={uuid}" for uuid in device_uuids(gpus)], by_id):
-        if listed.issuperset(names):
-            return names
-    raise ExecutorConfigError(
-        f"the Docker daemon's CDI devices name none of the leased cards {by_id}"
+def _card_access(gpus: Sequence[str]) -> dict[str, object]:
+    """The leased cards' own device nodes, and the groups that may open them: HIP in the
+    container then numbers these cards from 0 and cannot reach another one."""
+    nodes = list(
+        dict.fromkeys(node for gpu in gpus for node in amd_gpu.card(gpu).device_nodes)
     )
+    return {
+        "devices": [f"{node}:{node}:rw" for node in nodes],
+        "group_add": [str(gid) for gid in amd_gpu.device_groups(nodes)],
+    }
 
 
 def _dataset_volumes(names: Sequence[str]) -> dict[str, dict[str, str]]:
@@ -138,7 +128,7 @@ class DockerExecutor(LocalGpuExecutor):
         self._client_lock = threading.Lock()
         self._rootless_daemon: bool | None = None
         self._foreign_poll_interval = foreign_poll_interval
-        self._nvcc_releases: dict[str, str] = {}
+        self._hip_releases: dict[str, str] = {}
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is not None:
@@ -155,33 +145,6 @@ class DockerExecutor(LocalGpuExecutor):
             self._rootless_daemon = any("name=rootless" in str(opt) for opt in options)
         return self._rootless_daemon
 
-    def _rootless_gpus(
-        self, gpus: Sequence[str], env: dict[str, str]
-    ) -> dict[str, object]:
-        """How a rootless daemon attaches the cards: its nvidia runtime, else CDI. Asked on
-        every container, so a daemon reconfigured under a running broker is followed."""
-        info = self._get_client().info()
-        if "nvidia" in (info.get("Runtimes") or {}):
-            return {
-                "runtime": "nvidia",
-                "environment": {
-                    **env,
-                    "NVIDIA_VISIBLE_DEVICES": ",".join(device_ids(gpus)),
-                },
-            }
-        if not info.get("CDISpecDirs"):
-            raise ExecutorConfigError(
-                "the rootless Docker daemon has neither the nvidia runtime nor CDI"
-            )
-        return {
-            # CDI attaches the cards; "void" (as nvidia-ctk's specs set it) keeps any NVIDIA
-            # runtime from adding the image's NVIDIA_VISIBLE_DEVICES=all to them.
-            "environment": {**env, "NVIDIA_VISIBLE_DEVICES": "void"},
-            "device_requests": [
-                DeviceRequest(driver="cdi", device_ids=_cdi_names(gpus, info))
-            ],
-        }
-
     async def _until_foreign(self, gpus: Iterable[str], container_id: str) -> list[int]:
         while True:
             await asyncio.sleep(self._foreign_poll_interval)
@@ -191,7 +154,7 @@ class DockerExecutor(LocalGpuExecutor):
                     pids.extend(
                         await self._offload(gpu_locks.foreign_pids, gpu, container_id)
                     )
-            except Exception:  # noqa: BLE001, S112 - transient NVML failure must not abort job
+            except Exception:  # noqa: BLE001, S112 - transient probe failure must not abort job
                 continue
             if pids:
                 return pids
@@ -207,11 +170,10 @@ class DockerExecutor(LocalGpuExecutor):
             entry.partition("=")[::2]
             for entry in (attrs.get("Config") or {}).get("Env") or ()
         )
-        release = re.match(r"\d+\.\d+", env.get("CUDA_VERSION", ""))
         return _Image(
             id=image_id,
             pythonpath=env.get("PYTHONPATH", ""),
-            cuda_version=release[0] if release else self._nvcc_release(image_id),
+            cuda_version=self._hip_release(image_id),
         )
 
     def _runtime_digest(self) -> str | None:
@@ -220,12 +182,12 @@ class DockerExecutor(LocalGpuExecutor):
         except ExecutorError:
             return None
 
-    def _nvcc_release(self, image_id: str) -> str:
-        if image_id not in self._nvcc_releases:
+    def _hip_release(self, image_id: str) -> str:
+        if image_id not in self._hip_releases:
             command = ["docker", "run", "--rm", "--network", "none", image_id]
             try:
                 out = subprocess.run(
-                    [*command, "nvcc", "--version"],
+                    [*command, "hipcc", "--version"],
                     check=True,
                     capture_output=True,
                     text=True,
@@ -233,8 +195,8 @@ class DockerExecutor(LocalGpuExecutor):
                 ).stdout
             except (OSError, subprocess.SubprocessError):
                 return "unknown"
-            self._nvcc_releases[image_id] = parse_cuda_version(out)
-        return self._nvcc_releases[image_id]
+            self._hip_releases[image_id] = amd_gpu.hip_version(out)
+        return self._hip_releases[image_id]
 
     @staticmethod
     def _safe_remove(container) -> bool:
@@ -290,7 +252,7 @@ class DockerExecutor(LocalGpuExecutor):
             if rootless:
                 exec_kwargs: dict[str, object] = {
                     "command": list(argv),
-                    **self._rootless_gpus(gpus, base_env),
+                    "environment": base_env,
                     "tmpfs": {"/tmp": "rw,exec,mode=1777"},
                 }
             else:
@@ -299,11 +261,6 @@ class DockerExecutor(LocalGpuExecutor):
                     "command": list(argv),
                     "user": f"{uid}:{gid}",
                     "environment": base_env,
-                    "device_requests": [
-                        DeviceRequest(
-                            device_ids=device_ids(gpus), capabilities=[["gpu"]]
-                        )
-                    ],
                     "tmpfs": {"/tmp": f"rw,exec,uid={uid},gid={gid},mode=1777"},
                 }
             kwargs: dict[str, object] = {
@@ -335,42 +292,21 @@ class DockerExecutor(LocalGpuExecutor):
                 "UV_CACHE_DIR": "/tmp/uv-cache",
                 **env,
             }
-            if rootless:
-                exec_kwargs = {
-                    "command": list(argv),
-                    **self._rootless_gpus(gpus, base_env),
-                }
-            else:
-                exec_kwargs = {
-                    "command": [
-                        "/usr/bin/setpriv",
-                        "--reuid",
-                        str(os.getuid()),
-                        "--regid",
-                        str(os.getgid()),
-                        "--clear-groups",
-                        "--inh-caps=+sys_admin",
-                        "--ambient-caps=+sys_admin",
-                        "--",
-                        *argv,
-                    ],
-                    "environment": base_env,
-                    "user": "0:0",
-                    "device_requests": [
-                        DeviceRequest(
-                            device_ids=device_ids(gpus), capabilities=[["gpu"]]
-                        )
-                    ],
-                    "cap_add": ["SYS_ADMIN"],
-                }
+            # rocprofv3 needs no capability, so an agent's job gets none.
+            exec_kwargs = {"command": list(argv), "environment": base_env}
+            if not rootless:
+                exec_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
             kwargs = {
                 "working_dir": working_dir,
                 "volumes": volumes,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges"],
                 **exec_kwargs,
             }
             if not request.allow_network:
                 kwargs["network_mode"] = "none"
 
+        kwargs.update(_card_access(gpus))
         if mounts:
             kwargs["mounts"] = mounts
         if len(gpus) > 1:

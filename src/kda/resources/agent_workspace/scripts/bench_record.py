@@ -20,6 +20,7 @@ commit, and a hash of the benchmark harness so tampered rows are detectable.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import json
@@ -69,13 +70,11 @@ FIELDS = [
 
 
 def gpu_name() -> str:
-    out = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"],
-        check=False,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    return out.splitlines()[0] if out else "unknown"
+    for minor in sorted(Path("/dev/dri").glob("renderD*")):
+        name = Path("/sys/class/drm") / minor.name / "device/product_name"
+        with contextlib.suppress(OSError):
+            return f"{name.read_text().strip()}, {minor.name}"
+    return "unknown"
 
 
 def harness_sha() -> str:

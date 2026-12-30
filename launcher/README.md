@@ -34,7 +34,7 @@ bash launcher/cellctl.sh status "$cell"
 | `status` | Show service state, stop time, recent scores and agent logs. |
 | `stop` | Stop the cell and keep its Git history, logs and results. |
 | `services` | Start the broker and judge for [manual runs](../docs/running-experiments.md#run-a-flow-by-hand). |
-| `exec` | Run a command in the cell's environment, for example `bash launcher/cellctl.sh exec "$cell" gpu-run -- nvidia-smi`. |
+| `exec` | Run a command in the cell's environment, for example `bash launcher/cellctl.sh exec "$cell" gpu-run -- rocm-smi`. |
 | `smoke` | Test the workflow with a simulated GPU broker and judge. |
 
 Use a new seed such as `s2` for an independent run. To stop all cells
