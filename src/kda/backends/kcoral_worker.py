@@ -20,6 +20,8 @@ Python standard library. Handles:
 
 from __future__ import annotations
 
+from kda import amd_probe
+
 import fnmatch
 import hashlib
 import io
@@ -218,71 +220,13 @@ def _restore_writable(root: Path) -> None:
 
 
 def _capture_provenance(env: dict[str, str]) -> dict[str, str]:
-    gpu_model = "unknown"
-    driver_version = "unknown"
-    cuda_version = "unknown"
-
     visible = env.get("CUDA_VISIBLE_DEVICES", "").strip()
     first_gpu = visible.split(",")[0].strip() if visible else ""
-    smi_cmds: list[list[str]] = []
-    if first_gpu:
-        smi_cmds.append(
-            [
-                "nvidia-smi",
-                "-i",
-                first_gpu,
-                "--query-gpu=name,driver_version",
-                "--format=csv,noheader",
-            ]
-        )
-    smi_cmds.append(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,driver_version",
-            "--format=csv,noheader",
-        ]
-    )
-    for cmd in smi_cmds:
-        try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if proc.returncode == 0 and proc.stdout.strip():
-            line = proc.stdout.strip().splitlines()[0]
-            parts = [part.strip() for part in line.split(",", 1)]
-            if parts and parts[0]:
-                gpu_model = parts[0]
-            if len(parts) > 1 and parts[1]:
-                driver_version = parts[1]
-            break
-
-    try:
-        nvcc = subprocess.run(
-            ["nvcc", "--version"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if nvcc.returncode == 0:
-            match = _NVCC_RELEASE_RE.search(nvcc.stdout)
-            if match:
-                cuda_version = match.group(1)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
+    gpu_model, driver_version = amd_probe.query_gpu(first_gpu or "0", env=env)
     return {
         "gpu_model": gpu_model,
         "driver_version": driver_version,
-        "cuda_version": cuda_version,
+        "cuda_version": amd_probe.compiler_version(env),
     }
 
 

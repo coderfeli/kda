@@ -20,6 +20,8 @@ at construction and re-verifies before and immediately after every execution.
 
 from __future__ import annotations
 
+from kda import amd_probe
+
 import asyncio
 import codecs
 import contextlib
@@ -287,15 +289,7 @@ class NativeExecutor(LocalGpuExecutor):
     def _query_provenance(self, gpu: str) -> ExecProvenance:
         if self._cuda_version is None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                nvcc_out = subprocess.run(
-                    ["nvcc", "--version"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=QUERY_TIMEOUT_S,
-                    env=self._toolchain_env(),
-                ).stdout
-                self._cuda_version = parse_cuda_version(nvcc_out)
+                self._cuda_version = amd_probe.compiler_version(self._toolchain_env())
         model, driver = self._query_gpu_smi(gpu)
         return ExecProvenance(
             runtime_digest=self.environment_digest,

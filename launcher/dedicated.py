@@ -129,18 +129,13 @@ def paused_children():
 
 
 def require_idle_gpu(uuid: str) -> None:
-    """Fail closed: pausing a CUDA process does not free its GPU resources."""
-    import pynvml
+    """Fail closed: pausing a HIP process does not free its GPU resources."""
+    from kda import amd_probe
 
-    pynvml.nvmlInit()
-    try:
-        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
-        if pynvml.nvmlDeviceGetComputeRunningProcesses(handle):
-            raise EvaluationError(
-                "GPU still has CUDA processes; finish GPU commands before submitting"
-            )
-    finally:
-        pynvml.nvmlShutdown()
+    if amd_probe.gpu_pids(uuid):
+        raise EvaluationError(
+            "GPU still has HIP processes; finish GPU commands before submitting"
+        )
 
 
 @contextlib.contextmanager
@@ -187,7 +182,8 @@ def run(args) -> int:
         for name in (
             "PATH",
             "LD_LIBRARY_PATH",
-            "CUDA_HOME",
+            "ROCM_PATH",
+            "HIP_PATH",
             "PYTHONPATH",
             "VIRTUAL_ENV",
             "TVM_LIBRARY_PATH",

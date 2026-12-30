@@ -85,24 +85,16 @@ def visible_gpus():
         raw = os.environ.get(key, "").strip()
         if raw and raw.lower() not in ("none", "nodevfiles"):
             return [token.strip() for token in raw.split(",") if token.strip()]
-    listing = _probe("nvidia-smi", "--query-gpu=index", "--format=csv,noheader")
-    return [line.strip() for line in listing.splitlines() if line.strip()]
+    return amd_probe.gpu_indices()
 
 
 def query_provenance(gpus):
-    """GPU model, driver version and CUDA release seen inside the container."""
-    smi = _probe(
-        "nvidia-smi",
-        "--query-gpu=name,driver_version",
-        "--format=csv,noheader",
-        *(["-i", gpus[0]] if gpus else []),
-    )
-    model, _, driver = smi.partition("\n")[0].partition(",")
-    release = re.search(r"release\s+([0-9]+\.[0-9]+)", _probe("nvcc", "--version"))
+    """GPU model, driver version and HIP release seen inside the container."""
+    model, driver = amd_probe.query_gpu(gpus[0] if gpus else "0")
     return {
-        "gpu_model": model.strip() or "unknown",
-        "driver_version": driver.strip() or "unknown",
-        "cuda_version": release.group(1) if release else "unknown",
+        "gpu_model": model,
+        "driver_version": driver,
+        "cuda_version": amd_probe.compiler_version(),
     }
 
 

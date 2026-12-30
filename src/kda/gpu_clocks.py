@@ -3,12 +3,12 @@
 
 """Lock and reset a card's SM clock from the host, for a ``gpu-run`` job that asks for it.
 
-A job's container cannot change clocks: on a rootful B300 host ``nvidia-smi -lgc`` was refused
+A job's container cannot change clocks: on a rootful host ``rocm-smi --setperflevel`` was refused
 in the broker's job container (the agent's uid with an ambient SYS_ADMIN), as container root with
 docker's default capabilities, and in the judge's container; only container root with SYS_ADMIN
 may, which is close to host root and is not given to an agent. So the broker (or the Docker-free
 ``gpu-run``) locks every card of the job on the host before the job starts and resets them after
-the job, with ``sudo -n nvidia-smi`` (plain ``nvidia-smi`` when it runs as root). A host that does
+the job, with ``sudo -n rocm-smi --setperflevel high`` (plain when it runs as root). A host that does
 not let that user change clocks refuses the lock, and the job is not run.
 """
 
@@ -24,8 +24,8 @@ NO_PERMISSION = 4
 MAX_MHZ = 10_000
 
 _TIMEOUT_S = 60
-# A refusal, in sudo's words (the user may not run nvidia-smi without a password) or in
-# nvidia-smi's (it ran without the privilege).
+# A refusal, in sudo's words (the user may not run rocm-smi without a password) or in
+# rocm-smi's (it ran without the privilege).
 _DENIED = (
     "a password is required",
     "a terminal is required",
@@ -42,7 +42,7 @@ class ClockLockDenied(RuntimeError):
 
 
 class ClockLockFailed(RuntimeError):
-    """nvidia-smi did not lock the clock for another reason (a clock it rejects, a driver error)."""
+    """rocm-smi did not lock the clock for another reason (a clock it rejects, a driver error)."""
 
 
 def valid_mhz(value: object) -> int | None:
@@ -55,7 +55,7 @@ def valid_mhz(value: object) -> int | None:
 def _smi(gpu: int | str, *args: str) -> subprocess.CompletedProcess[str]:
     sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
     return subprocess.run(
-        [*sudo, "nvidia-smi", "-i", str(gpu), *args],
+        [*sudo, "rocm-smi", "-d", str(gpu), *args],
         capture_output=True,
         text=True,
         timeout=_TIMEOUT_S,
@@ -68,20 +68,20 @@ def lock_sm_clock(gpu: int | str, mhz: int) -> None:
 
     Raises:
       ClockLockDenied: the host does not let this user change clocks.
-      ClockLockFailed: nvidia-smi failed otherwise; the card may be locked, so reset it.
+      ClockLockFailed: rocm-smi failed otherwise; the card may be locked, so reset it.
     """
     try:
-        done = _smi(gpu, "-lgc", f"{mhz},{mhz}")
+        done = _smi(gpu, "--setperflevel", "high")
     except FileNotFoundError as exc:  # no sudo on this host
         raise ClockLockDenied(f"{exc.filename} not found") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ClockLockFailed(f"nvidia-smi took over {_TIMEOUT_S}s") from exc
+        raise ClockLockFailed(f"rocm-smi took over {_TIMEOUT_S}s") from exc
     if done.returncode == 0:
         return
     output = " ".join((done.stdout + done.stderr).split())
     if any(marker in output.lower() for marker in _DENIED):
         raise ClockLockDenied(output)
-    raise ClockLockFailed(output or f"nvidia-smi exited {done.returncode}")
+    raise ClockLockFailed(output or f"rocm-smi exited {done.returncode}")
 
 
 def applied_sm_clock(gpu: int | str) -> int | None:
@@ -90,25 +90,14 @@ def applied_sm_clock(gpu: int | str) -> int | None:
     A card holds a locked clock even when idle, and snaps a request to one of its supported clocks (an H200
     locked 1501 at 1515 and anything above 1830 at 1830), so this is the clock the job really gets.
     """
-    try:
-        done = subprocess.run(
-            ["nvidia-smi", "-i", str(gpu), "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    try:
-        return int(done.stdout.strip()) if done.returncode == 0 else None
-    except ValueError:
-        return None
+    from kda import amd_probe
+
+    return amd_probe.current_sclk_mhz(gpu)
 
 
 def reset_sm_clock(gpu: int | str) -> bool:
     """Undo :func:`lock_sm_clock` on card ``gpu``; whether it worked."""
     try:
-        return _smi(gpu, "-rgc").returncode == 0
+        return _smi(gpu, "--setperflevel", "auto").returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False

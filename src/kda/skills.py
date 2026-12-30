@@ -34,6 +34,15 @@ SKILLS = {
     "cdna3-isa": "Check CDNA3 (MI300/MI325) limits, LDS/AGPR/VGPR usage and synchronization.",
     "cdna4-isa": "Check CDNA4 (MI350/MI355) limits, LDS/AGPR/VGPR usage and synchronization.",
     "cdna5-isa": "Check CDNA5 (MI400/MI455) limits, LDS/AGPR/VGPR usage and synchronization.",
+    "flydsl-kernel-authoring": "Write, build and test FlyDSL kernels (Python DSL lowering to HIP/LLVM) on CDNA.",
+    "flydsl-tile-programming": "Tile-programming model of FlyDSL: layouts, thread mapping, async copies and pipelining.",
+    "debug-flydsl-kernel": "Debug failing or wrong-answer FlyDSL kernels: IR dumps, compilation errors, runtime faults.",
+    "kernel-trace-analysis": "Read kernel traces (rocprof/ATT) to find stalls, gaps and hot instructions.",
+    "lds-optimization": "Reduce LDS traffic, bank conflicts and LDS footprint in CDNA kernels.",
+    "prefetch-data-load": "Software prefetching for global loads in CDNA kernels.",
+    "gemm-optimization": "Optimize GEMM-family kernels on CDNA (tiling, MFMA scheduling, epilogue).",
+    "oob-detection": "Detect and verify out-of-bounds accesses in kernels.",
+    "kernel-code-cleanup": "Clean up kernel code while keeping performance.",
     "kernel-profiling": (
         "Plan the pipeline, measure the critical path and analyze rocprofv3 / "
         "rocprof-compute reports. Profile a separate probe because the benchmark "
@@ -49,7 +58,7 @@ _IGNORE = shutil.ignore_patterns(
 
 
 def default_skills(gpu: str) -> tuple[str, str]:
-    return GPU_TARGETS[gpu].hardware_skill, "kernel-profiling"
+    return GPU_TARGETS[gpu].hardware_skill, "kernel-profiling", "flydsl-kernel-authoring"
 
 
 def _usage(name: str) -> str:
