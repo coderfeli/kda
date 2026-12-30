@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 
-from kda import amd_gpu
+from . import amd_gpu
 
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind

@@ -29,7 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from kda import amd_gpu
+from kda.harness import amd_gpu
 from kda.backends import ExecutorConfigError, SlurmConfig
 from kda.gpu_locks import parse_gpu_indices
 from kda.skills import (

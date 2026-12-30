@@ -130,7 +130,7 @@ def paused_children():
 
 def require_idle_gpu(uuid: str) -> None:
     """Fail closed: pausing a HIP process does not free its GPU resources."""
-    from kda import amd_gpu
+    from kda.harness import amd_gpu
 
     if amd_gpu.compute_pids(uuid):
         raise EvaluationError(

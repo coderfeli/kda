@@ -25,7 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import amd_gpu, gpu_clocks, gpu_locks
+from .. import gpu_clocks, gpu_locks
+from ..harness import amd_gpu
 from .executor import (
     DEFAULT_EXEC_HOOKS,
     AttemptOutcome,

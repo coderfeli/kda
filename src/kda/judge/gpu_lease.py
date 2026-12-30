@@ -19,7 +19,7 @@ import os
 import time
 from pathlib import Path
 
-from .. import amd_gpu
+from ..harness import amd_gpu
 from ..gpu_locks import (
     DEFAULT_LOCK_DIR,
     card_lock_path,

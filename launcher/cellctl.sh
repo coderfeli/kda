@@ -303,7 +303,7 @@ with _ledger_lock(ledger):
 PY
     local gpu_uuid render_node node gid
     read -r gpu_uuid render_node < <("$PY" -c 'import sys
-from kda import amd_gpu
+from kda.harness import amd_gpu
 card = amd_gpu.card(sys.argv[1])
 print(card.uuid, card.render_node)' "$GPU")
     [[ "$gpu_uuid" == GPU-* && -n "$render_node" ]] || { echo "cellctl: cannot resolve GPU $GPU" >&2; return 1; }

@@ -21,7 +21,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from kda import amd_gpu
+from kda.harness import amd_gpu
 
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.

@@ -42,7 +42,8 @@ else:
 
 from kda.datasets import datasets_root
 
-from .. import amd_gpu, docker_daemon, gpu_clocks, gpu_locks
+from .. import docker_daemon, gpu_clocks, gpu_locks
+from ..harness import amd_gpu
 from .executor import (
     DATASETS_DIR,
     DEFAULT_CONTAINER_PYTHON,

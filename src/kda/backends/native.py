@@ -37,7 +37,8 @@ from typing import Literal
 
 from kda.datasets import datasets_root
 
-from .. import amd_gpu, gpu_clocks
+from .. import gpu_clocks
+from ..harness import amd_gpu
 from .executor import (
     DATASETS_DIR,
     MAX_JOB_TIMEOUT_S,

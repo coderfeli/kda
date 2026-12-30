@@ -10,7 +10,7 @@ clock is told so and is not run, rather than run at a clock nobody checked.
 
 from __future__ import annotations
 
-from kda import amd_gpu
+from kda.harness import amd_gpu
 
 # What a job sees when its card is locked.
 ENV = "LOCKED_GPU_CLOCK_MHZ"
