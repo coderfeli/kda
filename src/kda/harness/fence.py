@@ -55,6 +55,21 @@ def _handled(abi: int) -> int:
     return rights
 
 
+# Set to 1 by whoever runs the broker and the judge on a kernel without Landlock (before 5.13,
+# or booted without it): candidates then run unfenced there, and every run says so.
+UNFENCED = "KDA_ALLOW_UNFENCED"
+
+
+def available() -> bool:
+    """Whether this kernel's Landlock can hold :func:`confine`."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    abi = libc.syscall(
+        _CREATE_RULESET, None, ctypes.c_size_t(0), _CREATE_RULESET_VERSION
+    )
+    return abi >= 2
+
+
 def _below(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 

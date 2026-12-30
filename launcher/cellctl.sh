@@ -124,6 +124,11 @@ export TMPDIR=/tmp
 # user's uid, which never holds the capability; on a rootless one, as a root that is this user.
 # Either way it grants nothing on the host and only lets that call through.
 fence_caps=(--cap-add SYS_PTRACE)
+# On a kernel without Landlock humanize fences a turn with bubblewrap, which makes user, mount and
+# PID namespaces of its own: Docker's default seccomp profile and masked /proc do not let it.
+if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+  fence_caps+=(--security-opt seccomp=unconfined --security-opt systempaths=unconfined)
+fi
 
 usage() { sed -n '6,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 

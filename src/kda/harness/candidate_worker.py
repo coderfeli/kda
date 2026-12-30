@@ -410,6 +410,14 @@ def _confine(candidate: Path, scratch: Path) -> None:
         for path in map(Path, roots)
         if str(path) and not cwd.is_relative_to(path.resolve())
     }
+    if os.environ.get(fence.UNFENCED) == "1" and not fence.available():
+        print(
+            "WARNING: this kernel has no Landlock and KDA_ALLOW_UNFENCED=1: the candidate runs "
+            "unfenced and could read what the judge keeps from it",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
     fence.confine(
         read=(*_SYSTEM, *python, top),
         write=(scratch, Path("/dev"), Path("/proc")),

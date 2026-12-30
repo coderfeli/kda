@@ -43,7 +43,7 @@ else:
 from kda.datasets import datasets_root
 
 from .. import docker_daemon, gpu_clocks, gpu_locks
-from ..harness import amd_gpu
+from ..harness import amd_gpu, fence
 from .executor import (
     DATASETS_DIR,
     DEFAULT_CONTAINER_PYTHON,
@@ -308,6 +308,8 @@ class DockerExecutor(LocalGpuExecutor):
                 kwargs["network_mode"] = "none"
 
         kwargs.update(_card_access(gpus))
+        if os.environ.get(fence.UNFENCED) == "1":
+            base_env[fence.UNFENCED] = "1"
         if mounts:
             kwargs["mounts"] = mounts
         if len(gpus) > 1:
